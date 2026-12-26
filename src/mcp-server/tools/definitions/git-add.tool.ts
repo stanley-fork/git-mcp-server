@@ -13,6 +13,7 @@ import { renderListSection } from '../format/sections.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
 import {
   nonNegativeIntSchema,
@@ -53,7 +54,7 @@ export const gitAddTool = tool('git_add', {
         'Repository-relative pathspecs to stage; pass `["."]` to stage all changes. Mutually exclusive with `patch`.',
       ),
     patch: optionalNonBlank(z.string().max(10_485_760)).describe(
-      'Unified diff patch (as produced by `git_diff`) whose hunks will be staged into the index. To stage part of a file, keep its header lines and drop the other hunks; a missing final newline is added, and the `@@` line counts are recomputed when git cannot read the patch with the ones sent. Mutually exclusive with `paths`.',
+      'Unified diff patch (as produced by `git_diff`) whose hunks will be staged into the index. To stage part of a file, keep its header lines and drop the other hunks; a missing final newline is added, and the `@@` line counts are recomputed when git cannot read the patch with the ones sent or they leave changes out. Mutually exclusive with `paths`.',
     ),
     trackedOnly: z
       .boolean()
@@ -77,9 +78,16 @@ export const gitAddTool = tool('git_add', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Names the lines of `patch` that were read as text and not staged: ones set apart from a finished hunk that match nothing in the file.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -179,7 +187,7 @@ export const gitAddTool = tool('git_add', {
     {
       reason: 'patch_malformed',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'git cannot read the patch as a unified diff, even with a final newline added and the hunk line counts recomputed.',
+      when: 'git cannot read the patch as a unified diff, even with a final newline added and the hunk line counts recomputed, or it would skip some of the changes without failing.',
       recovery:
         'Pass the text git_diff returns: the diff --git, --- and +++ header lines, then whole hunks where every line starts with a space, +, -, or \\.',
       thrownBy: 'service',

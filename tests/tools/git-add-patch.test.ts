@@ -1,7 +1,8 @@
 /**
- * @fileoverview Real-git tests for `git_add { patch }`: a patch git reads is
- * applied as sent, one it cannot read is retried with a final newline and
- * recomputed hunk counts, and the two failure reasons stay apart.
+ * @fileoverview Real-git tests for `git_add { patch }`: a patch git reads whole
+ * is applied as sent, one it cannot read or would only partly read is retried
+ * with recomputed hunk counts, no change is ever left out of a success, and the
+ * two failure reasons stay apart.
  * @module tests/tools/git-add-patch.test
  */
 
@@ -148,9 +149,273 @@ describe('git_add patch reading (real git)', () => {
       }
     });
 
+    it('with a format-patch signature, or text around its file sections', async () => {
+      const everything = fileWith({ [FIVE]: 'FIVE', [THIRTY]: 'THIRTY' });
+      const both = await twoFilePatch();
+      const at = both.indexOf('diff --git a/g');
+      const between = (text: string) => `${both.slice(0, at)}${text}${both.slice(at)}`;
+      for (const patch of [
+        `${both}-- \n2.47.3\n\n`,
+        between('-- \n2.47.3\n\nFrom 1234 Mon Sep 17 00:00:00 2001\nSubject: g\n\n- one\n---\n'),
+        between('\ncommit 1234\nAuthor: A\n\n    - indented bullet\n\n'),
+        between('\nThe second file:\n- changes b\n\n'),
+        between('Index: g.txt\n=====\n'),
+        `Changes:\n- line 5\n+ line 30\n\n${both}\nDone.\n- nothing else\n`,
+      ]) {
+        await expectStaged(patch, everything);
+        expect(staged('g.txt')).toBe('a\nB\nc\n');
+        repo.git(['reset', '-q']);
+      }
+    });
+
+    it.each([
+      '@@count was reset twice:\n- once in init\n+ once in reset',
+      '@@ headers with low counts\n\n- lost a change',
+      '@@@ marks a merge\n- one column per parent',
+    ])('from commits whose message has a line starting with @@: %j', async (body) => {
+      const changed = fileWith({ [FIVE]: 'FIVE', [THIRTY]: 'THIRTY' });
+      await repo.commitFile('f.txt', changed, `fix: first\n\n${body}`);
+      await repo.commitFile('g.txt', 'a\nB\nc\n', `fix: second\n\n${body}`);
+      const mails = repo.git(['format-patch', '--stdout', 'HEAD~2']);
+      const log = repo.git(['log', '-p', '--reverse', '--format=%B', 'HEAD~2..HEAD']);
+      repo.git(['reset', '-q', 'HEAD~2']);
+      for (const patch of [mails, log]) {
+        expect(patch.match(/^@@/gm)?.length).toBeGreaterThan(3);
+        await expectStaged(patch, changed);
+        expect(staged('g.txt')).toBe('a\nB\nc\n');
+        repo.git(['reset', '-q']);
+      }
+    });
+
+    it('with a header that leaves the count out', async () => {
+      await repo.commitFile('one.txt', 'old\n', 'feat: one');
+      const patch = '--- a/one.txt\n+++ b/one.txt\n@@ -1 +1 @@\n-old\n+new\n';
+      await expectStaged(patch, fileWith());
+      expect(staged('one.txt')).toBe('new\n');
+    });
+
+    it('whose last lines delete or add a dash', async () => {
+      await repo.commitFile('dash.txt', 'a\n- \n', 'feat: dash');
+      await repo.writeFile('dash.txt', 'a\n-\n');
+      await repo.writeFile('g.txt', 'a\nB\nc\n');
+      const patch = repo.git(['diff', 'dash.txt', 'g.txt']);
+      expect(patch).toContain('\n-- \n+-\n');
+      await expectStaged(patch, fileWith());
+      expect(staged('dash.txt')).toBe('a\n-\n');
+      expect(staged('g.txt')).toBe('a\nB\nc\n');
+    });
+
+    it('of a CRLF file, or of a binary one', async () => {
+      await repo.commitFile('crlf.txt', 'a\r\n\r\nb\r\n', 'feat: crlf');
+      await repo.writeFile('crlf.txt', 'a\r\n\r\nB\r\n');
+      await repo.writeFile('bin', '\u0000\u0001binary');
+      repo.git(['add', '-N', 'bin']);
+      const patch = repo.git(['diff', '--binary', 'crlf.txt', 'bin']);
+      expect(patch).toContain('GIT binary patch');
+      repo.git(['reset', '-q']);
+      await expectStaged(patch, fileWith());
+      expect(staged('crlf.txt')).toBe('a\r\n\r\nB\r\n');
+      expect(staged('bin')).toBe('\u0000\u0001binary');
+    });
+
     it('spanning several files', async () => {
       await expectStaged(await twoFilePatch(), fileWith({ [FIVE]: 'FIVE', [THIRTY]: 'THIRTY' }));
       expect(staged('g.txt')).toBe('a\nB\nc\n');
+    });
+  });
+
+  /**
+   * `git apply` stops at the counts in the `@@` line and skips what follows without a word,
+   * so each of these patches applies cleanly with fewer changes than it carries.
+   */
+  describe('never reports success with a change left out', () => {
+    const TEN = 'line 10';
+    const BOTH = fileWith({ [FIVE]: 'FIVE', [TEN]: 'TEN' });
+    /** Lines 5 and 10 changed, in one hunk headed `@@ -2,12 +2,12 @@`. */
+    let shared: string;
+
+    beforeEach(async () => {
+      await repo.writeFile('f.txt', BOTH);
+      shared = repo.git(['diff', 'f.txt']);
+      expect(shared).toContain('@@ -2,12 +2,12 @@');
+    });
+
+    const counted = (header: string, patch = shared) => patch.replace('-2,12 +2,12', header);
+    const SIGNATURE = '-- \n2.47.3\n\n';
+    /** A second file's section with no `diff --git` line. */
+    const TRADITIONAL_G = '--- a/g.txt\n+++ b/g.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n';
+    const traditional = (patch: string) => patch.slice(patch.indexOf('--- a/f.txt'));
+
+    it.each<[string, () => string]>([
+      ['after the first change', () => counted('-2,7 +2,7')],
+      ['soon after the first change', () => counted('-2,5 +2,5')],
+      ['between the lines of the second change', () => counted('-2,9 +2,8')],
+      ['early, with no final newline', () => counted('-2,7 +2,7').trimEnd()],
+      ['early, with an extra blank line at the end', () => `${counted('-2,7 +2,7')}\n`],
+      ['early, with a format-patch signature', () => `${counted('-2,7 +2,7')}${SIGNATURE}`],
+      ['early, with prose set apart below', () => `${counted('-2,7 +2,7')}\nThat is it.\n`],
+    ])('stages every change when the counts stop %s', async (_, build) => {
+      const result = await expectStaged(build(), BOTH);
+      expect(result.structuredContent).toMatchObject({
+        staged: [{ path: 'f.txt', change: 'modified' }],
+        unstagedRemaining: 0,
+      });
+    });
+
+    it('counts a blank context line sent without its leading space', async () => {
+      const spaced = fileWith({ 'line 7': '' });
+      await repo.commitFile('f.txt', spaced, 'feat: blank line');
+      const want = fileWith({ [FIVE]: 'FIVE', 'line 7': '', [TEN]: 'TEN' });
+      await repo.writeFile('f.txt', want);
+      const patch = repo.git(['diff', 'f.txt']).replace('\n \n', '\n\n');
+      expect(patch).toContain(' line 6\n\n line 8\n');
+      await expectStaged(patch, want);
+      repo.git(['reset', '-q']);
+      await expectStaged(counted('-2,6 +2,6', patch), want);
+    });
+
+    it('stages every file when a hunk other than the last is counted short', async () => {
+      const g = await twoFilePatch();
+      const second = g.slice(g.indexOf('diff --git a/g'));
+      for (const patch of [
+        `${counted('-2,7 +2,7')}${second}`,
+        `${counted('-2,7 +2,7')}\nNow the other file:\n\n${second}`,
+        `${traditional(counted('-2,7 +2,7'))}${TRADITIONAL_G}`,
+      ]) {
+        await expectStaged(patch, BOTH);
+        expect(staged('g.txt')).toBe('a\nB\nc\n');
+        repo.git(['reset', '-q']);
+      }
+    });
+
+    it('refuses a short count whose whole hunk does not match, naming its header', async () => {
+      const patch = counted('-2,7 +2,7').replace(' line 12', ' not line 12');
+      const refused = await expectRefused(patch, 'patch_does_not_apply', JsonRpcErrorCode.Conflict);
+      expect(JSON.stringify(refused.content)).toContain('line 5 of the patch');
+    });
+
+    it.each<[string, number, () => string]>([
+      [
+        'follows an @@ line with no line numbers',
+        14,
+        () => `${firstHunk}@@ function two()\n line 9\n-line 10\n+TEN\n line 11\n`,
+      ],
+      [
+        'follows an @@ line with a stray space, below a blank line',
+        15,
+        () => `${firstHunk}\n@@ -9,3 + 9,3 @@\n line 9\n-line 10\n+TEN\n line 11\n`,
+      ],
+      [
+        'follows an unreadable @@ line below a hunk counted wrong',
+        14,
+        () =>
+          `${firstHunk.replace('-2,7 +2,7', '-2,9 +2,9')}@@ two\n line 9\n-line 10\n+TEN\n line 11\n`,
+      ],
+      [
+        'follows a context line sent without its leading space, where the counts end',
+        14,
+        () => counted('-2,7 +2,7').replace('\n line 9', '\nline 9'),
+      ],
+      [
+        'comes before a line with no prefix that recounting cannot pass',
+        17,
+        () => counted('-2,8 +2,8').replace('\n line 11', '\nline 11'),
+      ],
+    ])('refuses a change that %s', async (_, line, build) => {
+      const refused = await expectRefused(
+        build(),
+        'patch_malformed',
+        JsonRpcErrorCode.ValidationError,
+      );
+      expect(refused.structuredContent).toMatchObject({ error: { data: { line } } });
+      expect(JSON.stringify(refused.content)).toContain(`line ${line}`);
+    });
+
+    it('refuses changes below a context line that lost its space and reads like a file header', async () => {
+      const file = (ten: string) => fileWith({ 'line 9': 'diff -u old new', [TEN]: ten });
+      await repo.commitFile('f.txt', file(TEN), 'feat: diff line');
+      await repo.writeFile('f.txt', file('TEN'));
+      const patch = repo.git(['diff', 'f.txt']).replace('\n diff -u', '\ndiff -u');
+      expect(patch).toContain('@@ -7,7 +7,7 @@');
+      for (const sent of [patch, patch.replace('-7,7 +7,7', '-7,2 +7,2')]) {
+        const refused = await expectRefused(
+          sent,
+          'patch_malformed',
+          JsonRpcErrorCode.ValidationError,
+        );
+        expect(refused.structuredContent).toMatchObject({ error: { data: { line: 8 } } });
+      }
+    });
+
+    it('refuses git_diff output that holds a conflicted file, and stages the rest without it', async () => {
+      repo.git(['checkout', '-q', '--', '.']);
+      repo.git(['checkout', '-q', '-b', 'theirs']);
+      await repo.commitFile('f.txt', fileWith({ [FIVE]: 'THEIRS' }), 'feat: theirs');
+      repo.git(['checkout', '-q', 'main']);
+      await repo.commitFile('f.txt', fileWith({ [FIVE]: 'OURS' }), 'feat: ours');
+      expect(() => repo.git(['merge', '-q', 'theirs'])).toThrow();
+      await repo.writeFile('g.txt', 'a\nB\nc\n');
+      const diff = await runToolContract(gitDiffTool, { path: repo.dir });
+      const { patch } = diff.structuredContent as { patch: string };
+      expect(patch).toContain('@@@ ');
+
+      const refused = await stage(patch);
+      expect(refused.structuredContent).toMatchObject({
+        error: { data: { reason: 'patch_malformed' } },
+      });
+      expect(JSON.stringify(refused.content)).toContain('combined diff');
+      expect(staged('g.txt')).toBe('a\nb\nc\n');
+
+      expect((await stage(patch.slice(patch.indexOf('diff --git')))).isError).not.toBe(true);
+      expect(staged('g.txt')).toBe('a\nB\nc\n');
+    });
+  });
+
+  describe('reads lines set apart from a finished hunk as text, and says so', () => {
+    const bothStaged = fileWith({ [FIVE]: 'FIVE', [THIRTY]: 'THIRTY' });
+    const expectNotice = async (patch: string, content: string, line: number) => {
+      const result = await expectStaged(patch, content);
+      const { notice } = result.structuredContent as { notice?: string };
+      expect(notice).toContain(`line ${line} of the patch`);
+      expect(JSON.stringify(result.content)).toContain(`line ${line} of the patch`);
+    };
+
+    it.each<[string, string, number]>([
+      ['a list under a blank line', '\n- raises the limit\n+ and logs it\n', 15],
+      ['a list whose items wrap', '\n- raises the\n  limit\n\n- logs it\n', 15],
+      ['a signature with no version', '-- \n', 14],
+      ['a signature with no version, and blank lines', '-- \n\n\n', 14],
+    ])('%s', async (_, text, line) => {
+      await expectNotice(`${firstHunk}${text}`, FIRST_HUNK_STAGED, line);
+    });
+
+    it('between file sections, and with no final newline', async () => {
+      await repo.writeFile('g.txt', 'a\nB\nc\n');
+      const diff = await repo.git(['diff']);
+      const at = diff.indexOf('diff --git a/g.txt');
+      const patch = `${diff.slice(0, at)}\n- next, g.txt\n\n${diff.slice(at)}`;
+      await expectNotice(patch.trimEnd(), bothStaged, 24);
+      expect(staged('g.txt')).toBe('a\nB\nc\n');
+    });
+
+    it('but as changes when they match the file', async () => {
+      await repo.commitFile('h.txt', 'a\nb\n\n- \n', 'feat: h');
+      await repo.writeFile('h.txt', 'A\nb\n\nz\n');
+      const patch = '--- a/h.txt\n+++ b/h.txt\n@@ -1,2 +1,2 @@\n-a\n+A\n b\n\n-- \n+z\n';
+      const result = await stage(patch);
+      expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+      expect(staged('h.txt')).toBe('A\nb\n\nz\n');
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it.each<[string, string]>([
+      ['directly under the hunk', '- raises the limit\n'],
+      ['below a hunk whose counts are short as well', '\n- raises the limit\n'],
+    ])('but refuses them %s', async (where, text) => {
+      const patch = where.startsWith('below')
+        ? full.replace('-2,7 +2,7', '-2,4 +2,4') + text
+        : firstHunk + text;
+      await expectRefused(patch, 'patch_does_not_apply', JsonRpcErrorCode.Conflict);
     });
   });
 

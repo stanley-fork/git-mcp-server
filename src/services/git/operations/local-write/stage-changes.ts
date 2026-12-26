@@ -5,12 +5,13 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { conflict, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { conflict, type McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { getGitRunner, redactCredentials, withRepoWriteLock } from '../../git-runner.js';
 import { assertWorkingTree } from '../../repository-layout.js';
-import type { ResolvedRepo, StatusEntry } from '../../types.js';
+import type { GitRunResult, ResolvedRepo, StatusEntry } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import { delimitHunks, findOmissions, type Omission } from './patch-hunks.js';
 
 export interface StageChangesInput {
   force?: boolean;
@@ -35,37 +36,57 @@ interface PatchReading {
 }
 
 /**
- * Drops empty lines between file sections and hunks and at the end, and ends the text with
- * one newline. `--recount` counts lines instead of trusting the `@@` header, so it takes
- * such a separator for a blank context line the file does not have.
+ * The ways to read a patch, in the order to try them: as sent, then repaired, smallest repair
+ * first. One whose counts leave changes out is only ever read with its hunks counted again.
  */
-function dropSeparatorLines(patch: string): string {
-  const kept: string[] = [];
-  for (const line of patch.split('\n').toReversed()) {
-    const next = kept.at(-1);
-    const separates = next === undefined || next.startsWith('diff ') || next.startsWith('@@ ');
-    if (line === '' && separates) continue;
-    kept.push(line);
+function* readingsOf(patch: string, omission: Omission | undefined): Generator<PatchReading> {
+  if (!omission) {
+    yield { flags: [], patch };
+    if (!patch.endsWith('\n')) yield { flags: [], patch: `${patch}\n` };
   }
-  return `${kept.toReversed().join('\n')}\n`;
+  yield { flags: ['--recount'], patch: delimitHunks(patch) };
 }
 
-/** Repairs to try, smallest first, on a patch git cannot read as sent. */
-function repairedReadings(patch: string): PatchReading[] {
-  return [
-    ...(patch.endsWith('\n') ? [] : [{ flags: [], patch: `${patch}\n` }]),
-    { flags: ['--recount'], patch: dropSeparatorLines(patch) },
-  ];
+/** The failure for a patch git would accept and then stage only part of. */
+function partlyReadError({ cause, line }: Omission): McpError {
+  const at = `line ${line} of the patch`;
+  const problem = {
+    'combined-diff': `${at} starts a combined diff, which git shows for a file in conflict and cannot stage`,
+    'short-count': `the counts on ${at} leave out changes that follow it`,
+    'unprefixed-line': `${at} starts with none of space, +, -, or \\, so the hunk around it cannot be read whole`,
+    'unreadable-header': `${at} is not a hunk header such as @@ -3,7 +3,8 @@, so the changes under it belong to no hunk`,
+  }[cause];
+  return validationError(`git cannot read the patch: ${problem}. Nothing was staged.`, {
+    reason: 'patch_malformed',
+    line,
+    ...(cause === 'combined-diff'
+      ? {
+          recovery: {
+            hint: "Leave that file's section out of the patch. Once its conflict is resolved, stage the file with paths.",
+          },
+        }
+      : {}),
+  });
 }
 
 /**
- * Applies a unified diff to the index as sent. Only when git cannot read it, retries with a
- * final newline, then with its hunk line counts recomputed. A patch git reads is never
- * altered: one whose hunks do not match fails as `patch_does_not_apply`.
+ * Applies a unified diff to the index as sent. When git cannot read it, or its hunk counts
+ * leave changes out, retries with a final newline, then with the counts recomputed. A patch
+ * git reads whole is never altered: one whose hunks do not match fails as
+ * `patch_does_not_apply`. Lines set apart from a finished hunk are changes only if they match;
+ * otherwise the patch is applied without them and the notice returned says so.
  *
  * @throws {McpError} `patch_does_not_apply` or `patch_malformed`; the index is unchanged.
  */
-async function applyPatchToIndex(root: string, patch: string, ctx: Context): Promise<void> {
+async function applyPatchToIndex(
+  root: string,
+  patch: string,
+  ctx: Context,
+): Promise<string | undefined> {
+  const omissions = findOmissions(patch);
+  const [omission] = omissions;
+  if (omission && omission.cause !== 'short-count') throw partlyReadError(omission);
+
   const runner = getGitRunner();
   const check = (reading: PatchReading) =>
     runner.exec(
@@ -84,46 +105,66 @@ async function applyPatchToIndex(root: string, patch: string, ctx: Context): Pro
    * `--numstat` only parses, and reports the lines each file changes: none means git
    * dropped an unfinished header, not that it read the patch.
    */
-  const readsAsSent = async (): Promise<boolean> => {
+  const parses = async (reading: PatchReading): Promise<boolean> => {
     const res = await runner.exec(
-      ['apply', '--numstat'],
-      { cwd: root, stdin: patch, allowNonZeroExit: [1, APPLY_UNREADABLE_EXIT] },
+      ['apply', '--numstat', ...reading.flags],
+      { cwd: root, stdin: reading.patch, allowNonZeroExit: [1, APPLY_UNREADABLE_EXIT] },
       ctx,
     );
     return res.exitCode === 0 && /^(?!0\t0\t)./m.test(res.stdout);
   };
 
-  let reading: PatchReading = { flags: [], patch };
-  let result = await check(reading);
-
-  if (result.exitCode === APPLY_UNREADABLE_EXIT && !(await readsAsSent())) {
-    // Its line numbers count the caller's own text.
-    const stderr = redactCredentials(result.stderr.trim());
-    for (reading of repairedReadings(patch)) {
-      result = await check(reading);
-      if (result.exitCode !== APPLY_UNREADABLE_EXIT) break;
+  let read: { reading: PatchReading; result: GitRunResult } | undefined;
+  /** What git said of the first reading, whose line numbers count the caller's own text. */
+  let unreadable: string | undefined;
+  for (const reading of readingsOf(patch, omission)) {
+    const result = await check(reading);
+    if (result.exitCode !== APPLY_UNREADABLE_EXIT || (await parses(reading))) {
+      read = { reading, result };
+      break;
     }
-    if (result.exitCode === APPLY_UNREADABLE_EXIT) {
-      throw validationError(`git cannot read the patch: ${stderr}`, {
-        reason: 'patch_malformed',
-        stderr,
-      });
+    unreadable ??= redactCredentials(result.stderr.trim());
+  }
+
+  let notice: string | undefined;
+  const mayHoldText = omission && omissions.every(({ setApart }) => setApart !== undefined);
+  if (mayHoldText && read?.result.exitCode !== 0) {
+    // As sent, git reads each hunk to the end of its counts and skips what is set apart below.
+    const reading = { flags: [], patch: patch.endsWith('\n') ? patch : `${patch}\n` };
+    const result = await check(reading);
+    if (result.exitCode === 0) {
+      read = { reading, result };
+      const at = omissions.map(({ setApart }) => setApart).join(', ');
+      notice = `The text from line ${at} of the patch follows a finished hunk and matches nothing in its file, so it was read as a comment and not staged.`;
     }
   }
 
-  if (result.exitCode !== 0) {
-    const stderr = redactCredentials(result.stderr.trim());
-    throw conflict(`Patch does not apply cleanly to the index: ${stderr}`, {
+  if (!read) {
+    if (omission) throw partlyReadError(omission);
+    throw validationError(`git cannot read the patch: ${unreadable}`, {
+      reason: 'patch_malformed',
+      stderr: unreadable,
+    });
+  }
+
+  if (read.result.exitCode !== 0) {
+    const stderr = redactCredentials(read.result.stderr.trim());
+    const recounted = omission
+      ? ` The counts on line ${omission.line} of the patch leave out changes that follow it, so its hunk was read to the end.`
+      : '';
+    throw conflict(`Patch does not apply cleanly to the index: ${stderr}${recounted}`, {
       reason: 'patch_does_not_apply',
       stderr,
+      ...(omission ? { line: omission.line } : {}),
     });
   }
 
   await runner.exec(
-    ['apply', '--cached', ...reading.flags],
-    { cwd: root, isWrite: true, stdin: reading.patch },
+    ['apply', '--cached', ...read.reading.flags],
+    { cwd: root, isWrite: true, stdin: read.reading.patch },
     ctx,
   );
+  return notice;
 }
 
 /** Stages files by pathspec or unified diff patch (`git_add`). */
@@ -154,7 +195,8 @@ export async function stageChanges(
       args.push('--', ...input.paths);
       await runner.exec(args, { cwd: repo.root, isWrite: true }, ctx);
     } else if (input.patch !== undefined) {
-      await applyPatchToIndex(repo.root, input.patch, ctx);
+      const notice = await applyPatchToIndex(repo.root, input.patch, ctx);
+      if (notice !== undefined) ctx.enrich.notice(notice);
     }
 
     const status = await getRepositoryStatus(repo, ctx);
