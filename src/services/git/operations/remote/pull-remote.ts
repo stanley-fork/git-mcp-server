@@ -20,14 +20,27 @@ import {
 } from '../../signing.js';
 import type { ConflictEntry, GitRunResult, RecoveryEntry } from '../../types.js';
 import { resolveRepository } from '../../working-directory.js';
+import {
+  assertNoneSetAside,
+  describeSetAsideChanges,
+  readUnrestoredChanges,
+} from '../autostash.js';
 import { readCleanupOverride } from '../commit-message.js';
 import { listCommitsBetween } from '../commit-range.js';
 import { failedHookOf, hookRejectedError } from '../hook-failure.js';
+import { withLateCaptureState } from '../late-capture.js';
+import { withCapturesListed } from '../listed-captures.js';
 import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
 import { listDiffPaths, listRebasedCommits, listTreePaths } from '../path-listing.js';
 import { getHeadSha, requireRefSha } from '../ref-resolution.js';
 import { readRemoteConfig } from '../remote-config.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import { mergeOutcomeFlags } from '../sequencer/merge-operation.js';
+import {
+  findLoneStagedSubmodules,
+  loneStagedSubmoduleError,
+  readStagedSubmoduleOverride,
+} from '../sequencer/staged-submodules.js';
 import {
   mergeStoppedByHookError,
   REBASE_HOOKS,
@@ -70,6 +83,8 @@ export interface PullRemoteResult {
   files?: string[];
   head: string | null;
   nextToolSuggestions: NextToolSuggestion[];
+  /** Set when git has not put the caller's uncommitted changes back. */
+  notice?: string;
   previousHead: string | null;
   recovery?: RecoveryEntry[];
   result: PullOutcome;
@@ -232,6 +247,15 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
       behind = Number.parseInt(countRes.stdout.trim(), 10) || 0;
     }
 
+    const loneSubmodules = findLoneStagedSubmodules(status);
+    if (loneSubmodules.length > 0 && ahead > 0 && strategy !== 'ff-only') {
+      throw loneStagedSubmoduleError(loneSubmodules, strategy, 'git_pull');
+    }
+    // A rebase keeps what it sets aside in a place of its own, except when it only fast-forwards.
+    if (strategy !== 'rebase' || ahead === 0) {
+      await assertNoneSetAside(repo, remoteTipSha, 'git_pull', runner, ctx);
+    }
+
     // Capture at-risk untracked/ignored paths (and old tip before rebase) before integrating.
     const recovery: RecoveryEntry[] = [];
     const incomingPaths = await listIncomingPaths(repo.root, previousHead, remoteTipSha, ctx);
@@ -244,28 +268,40 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
             ctx,
           )
         : { commits: [], paths: [] };
-    const filesCapture = await captureWorkingTreeAndPaths({
-      root: repo.root,
-      gitDir: repo.gitDir,
-      tool: 'git_pull',
-      mode: strategy,
-      includeTracked: false,
-      incomingPaths: [...incomingPaths, ...rebased.paths],
-      incomingTrees: [remoteTipSha, ...rebased.commits],
-      runner,
-      ctx,
-    });
+    // The fetch has moved the tracking ref by now.
+    const afterFetch = {
+      captures: recovery,
+      state: `"${targetRemote}/${targetBranch}" was fetched and is at ${remoteTipSha}, but nothing was integrated: the current branch, index, and files are unchanged.`,
+      next: 'call git_pull again with the same input',
+    };
+    const filesCapture = await withLateCaptureState(
+      captureWorkingTreeAndPaths({
+        root: repo.root,
+        gitDir: repo.gitDir,
+        tool: 'git_pull',
+        mode: strategy,
+        includeTracked: false,
+        incomingPaths: [...incomingPaths, ...rebased.paths],
+        incomingTrees: [remoteTipSha, ...rebased.commits],
+        runner,
+        ctx,
+      }),
+      afterFetch,
+    );
     if (filesCapture !== null) recovery.push(filesCapture);
 
     if (strategy === 'rebase' && previousHead !== null && ahead > 0) {
-      const tipCapture = await captureRef({
-        root: repo.root,
-        hash: previousHead,
-        kind: 'tip',
-        tool: 'git_pull',
-        runner,
-        ctx,
-      });
+      const tipCapture = await withLateCaptureState(
+        captureRef({
+          root: repo.root,
+          hash: previousHead,
+          kind: 'tip',
+          tool: 'git_pull',
+          runner,
+          ctx,
+        }),
+        afterFetch,
+      );
       recovery.push(tipCapture);
     }
 
@@ -282,10 +318,13 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
 
     // Fast-forward path (`ff-only`, unborn repo, or `ahead === 0` with no rewrite needed).
     if (strategy === 'ff-only' || previousHead === null || ahead === 0) {
-      const ffRes = await runner.exec(
-        ['merge', '--ff-only', '--end-of-options', trackingRef],
-        { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
-        ctx,
+      const ffRes = await withCapturesListed(
+        runner.exec(
+          ['merge', '--ff-only', ...mergeOutcomeFlags(false), '--end-of-options', trackingRef],
+          { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
+          ctx,
+        ),
+        recovery,
       );
       await assertMergeNotStopped(ffRes);
 
@@ -297,50 +336,63 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
         // A fast-forward lands exactly the incoming tree, so its changed files are the incoming paths.
         files: incomingPaths,
         ...(recovery.length > 0 ? { recovery } : {}),
-        nextToolSuggestions: [],
+        ...(await readUnrestoredChanges(repo, ffRes, input.path, ctx)),
       };
     }
 
     if (strategy === 'merge') {
-      const mergeOutcome = await runWithSigningFallback({
-        kind: 'commit',
-        phase: 'start',
-        ctx,
-        abortPartial: async () => {
-          await runner.exec(
-            ['merge', '--abort'],
-            { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
-            ctx,
-          );
-        },
-        run: async (signingFlags) => {
-          const res = await runner.exec(
-            // `--ff` is git's default; stated because `merge.ff=only` would refuse diverged histories.
-            ['merge', '--ff', '--no-edit', ...signingFlags, '--end-of-options', trackingRef],
-            {
-              cwd: repo.root,
-              isWrite: true,
-              allowNonZeroExit: [1],
-              blockingHooks: ['reference-transaction'],
-            },
-            ctx,
-          );
-          await assertMergeNotStopped(res);
+      const submoduleOverride = await readStagedSubmoduleOverride(repo.root, runner, ctx);
+      const mergeOutcome = await withCapturesListed(
+        runWithSigningFallback({
+          kind: 'commit',
+          phase: 'start',
+          ctx,
+          abortPartial: async () => {
+            await runner.exec(
+              ['merge', '--abort'],
+              { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+              ctx,
+            );
+          },
+          run: async (signingFlags) => {
+            const res = await runner.exec(
+              // `--ff` is git's default; stated because `merge.ff=only` would refuse diverged histories.
+              [
+                'merge',
+                '--ff',
+                ...mergeOutcomeFlags(false),
+                '--no-edit',
+                ...signingFlags,
+                '--end-of-options',
+                trackingRef,
+              ],
+              {
+                cwd: repo.root,
+                isWrite: true,
+                allowNonZeroExit: [1],
+                blockingHooks: ['reference-transaction'],
+                configOverrides: submoduleOverride,
+              },
+              ctx,
+            );
+            await assertMergeNotStopped(res);
 
-          if (res.exitCode !== 0) {
-            const conflictStatus = await getRepositoryStatus(repo, ctx, {
-              includeUntracked: false,
-            });
-            if (conflictStatus.conflicts.length > 0) {
-              return { conflicted: true as const, conflicts: conflictStatus.conflicts };
+            if (res.exitCode !== 0) {
+              const conflictStatus = await getRepositoryStatus(repo, ctx, {
+                includeUntracked: false,
+              });
+              if (conflictStatus.conflicts.length > 0) {
+                return { conflicted: true as const, conflicts: conflictStatus.conflicts };
+              }
+
+              throw classifyGitStderr(res.stderr, { command: 'merge', exitCode: res.exitCode });
             }
 
-            throw classifyGitStderr(res.stderr, { command: 'merge', exitCode: res.exitCode });
-          }
-
-          return { conflicted: false as const };
-        },
-      });
+            return { conflicted: false as const, res };
+          },
+        }),
+        recovery,
+      );
 
       const newHead = await getHeadSha(repo.root, ctx);
 
@@ -351,6 +403,7 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
           head: newHead,
           commits: 0,
           conflicts: mergeOutcome.result.conflicts,
+          ...(await describeSetAsideChanges(repo, 'merge', ctx)),
           ...(recovery.length > 0 ? { recovery } : {}),
           nextToolSuggestions: buildSequencerSuggestions(
             'merge',
@@ -376,61 +429,67 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
           ? { signingWarning: mergeOutcome.signingWarning }
           : {}),
         ...(recovery.length > 0 ? { recovery } : {}),
-        nextToolSuggestions: [],
+        ...(await readUnrestoredChanges(repo, mergeOutcome.result.res, input.path, ctx)),
       };
     }
 
     // strategy === 'rebase' (ahead > 0, behind > 0)
     const configOverrides = await readCleanupOverride(repo.root, ['strip'], runner, ctx);
-    const rebaseOutcome = await runWithSigningFallback({
-      kind: 'commit',
-      phase: 'start',
-      ctx,
-      abortPartial: async () => {
-        await runner.exec(
-          ['rebase', '--abort'],
-          { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
-          ctx,
-        );
-      },
-      run: async (signingFlags) => {
-        const res = await runner.exec(
-          ['rebase', ...signingFlags, '--end-of-options', trackingRef],
-          {
-            cwd: repo.root,
-            isWrite: true,
-            allowNonZeroExit: [1],
-            blockingHooks: REBASE_HOOKS,
-            configOverrides,
-          },
-          ctx,
-        );
+    const rebaseOutcome = await withCapturesListed(
+      runWithSigningFallback({
+        kind: 'commit',
+        phase: 'start',
+        ctx,
+        abortPartial: async () => {
+          await runner.exec(
+            ['rebase', '--abort'],
+            { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+            ctx,
+          );
+        },
+        run: async (signingFlags) => {
+          const res = await runner.exec(
+            ['rebase', ...signingFlags, '--end-of-options', trackingRef],
+            {
+              cwd: repo.root,
+              isWrite: true,
+              allowNonZeroExit: [1],
+              blockingHooks: REBASE_HOOKS,
+              configOverrides,
+            },
+            ctx,
+          );
 
-        if (res.exitCode !== 0) {
-          // Checked before the status probe: a signing failure leaves a rebase stopped without conflicts.
-          if (isSigningFailure(res)) throw signingFailedError('rebase', res.stderr);
+          if (res.exitCode !== 0) {
+            // Checked before the status probe: a signing failure leaves a rebase stopped without conflicts.
+            if (isSigningFailure(res)) throw signingFailedError('rebase', res.stderr);
 
-          const conflictStatus = await getRepositoryStatus(repo, ctx, {
-            includeUntracked: false,
-          });
-          const failedHook = failedHookOf(res);
-          if (failedHook !== undefined && conflictStatus.conflicts.length === 0) {
-            throw await rebaseStoppedByHookError(
-              repo,
-              { res, failedHook, after: conflictStatus, captures: recovery, previousHead },
-              'call git_pull again with the same input',
-            );
+            const conflictStatus = await getRepositoryStatus(repo, ctx, {
+              includeUntracked: false,
+            });
+            const failedHook = failedHookOf(res);
+            if (failedHook !== undefined && conflictStatus.conflicts.length === 0) {
+              throw await rebaseStoppedByHookError(
+                repo,
+                { res, failedHook, after: conflictStatus, captures: recovery, previousHead },
+                'call git_pull again with the same input',
+              );
+            }
+            if (
+              conflictStatus.conflicts.length > 0 ||
+              conflictStatus.operation?.kind === 'rebase'
+            ) {
+              return { conflicted: true as const, conflicts: conflictStatus.conflicts };
+            }
+
+            throw classifyGitStderr(res.stderr, { command: 'rebase', exitCode: res.exitCode });
           }
-          if (conflictStatus.conflicts.length > 0 || conflictStatus.operation?.kind === 'rebase') {
-            return { conflicted: true as const, conflicts: conflictStatus.conflicts };
-          }
 
-          throw classifyGitStderr(res.stderr, { command: 'rebase', exitCode: res.exitCode });
-        }
-
-        return { conflicted: false as const };
-      },
-    });
+          return { conflicted: false as const, res };
+        },
+      }),
+      recovery,
+    );
 
     const newHead = await getHeadSha(repo.root, ctx);
 
@@ -441,6 +500,7 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
         head: newHead,
         commits: 0,
         conflicts: rebaseOutcome.result.conflicts,
+        ...(await describeSetAsideChanges(repo, 'rebase', ctx)),
         ...(recovery.length > 0 ? { recovery } : {}),
         nextToolSuggestions: buildSequencerSuggestions(
           'rebase',
@@ -472,7 +532,7 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
         ? { signingWarning: rebaseOutcome.signingWarning }
         : {}),
       ...(recovery.length > 0 ? { recovery } : {}),
-      nextToolSuggestions: [],
+      ...(await readUnrestoredChanges(repo, rebaseOutcome.result.res, input.path, ctx)),
     };
   });
 }

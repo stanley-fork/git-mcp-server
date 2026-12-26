@@ -10,6 +10,7 @@ import { renderRemoteSummary } from '@/mcp-server/tools/format/repository-state.
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '@/mcp-server/tools/schemas/enrichment.js';
 import { gitUrlSchema } from '@/mcp-server/tools/schemas/git-url-schema.js';
 import {
@@ -74,9 +75,14 @@ export const gitRemoteTool = tool('git_remote', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe('Set when a reference-transaction hook failed after the rename was complete.'),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -114,6 +120,14 @@ export const gitRemoteTool = tool('git_remote', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The specified remote name is not configured in this repository.',
       recovery: 'List configured remotes with git_list_refs { kind: "remotes" } before retrying.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A reference-transaction hook refused to move or delete the tracking refs of a rename or remove (its output is in data.hookOutput). git had already edited the config; the message says what is left.',
+      recovery:
+        'Fix what data.hookOutput reports. After a remove, call git_remote again with the same input; after a rename, first rename the remote back to its old name.',
       thrownBy: 'service',
     },
     {

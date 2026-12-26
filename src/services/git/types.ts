@@ -34,6 +34,11 @@ export interface StatusEntry {
   change: FileChangeKind;
   from?: string;
   path: string;
+  /**
+   * Set when the entry is a submodule: unstaged, when the change is inside it (another commit
+   * checked out, or files edited or added there); staged, when no file takes or leaves its place.
+   */
+  submodule?: true;
 }
 
 /** Conflict classification derived from porcelain v2 unmerged XY codes. */

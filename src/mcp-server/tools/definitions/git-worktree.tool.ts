@@ -303,7 +303,7 @@ export const gitWorktreeTool = tool('git_worktree', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'mode "add" was stopped by a git hook (data.hook, with its output in data.hookOutput). No worktree was added; the message says whether branch was created.',
+      when: 'mode "add" was stopped by a git hook (data.hook, with its output in data.hookOutput). No worktree was added; the message says whether branch was created. Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery:
         'Fix what data.hookOutput reports, then add the worktree again, passing a branch that was already created as commitish.',
       thrownBy: 'service',

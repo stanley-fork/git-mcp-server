@@ -15,6 +15,7 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { McpError, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { getGitRunner, LITERAL_PATHSPECS, redactCredentials } from '../../git-runner.js';
 import { isValidGitUrl } from '../../git-url.js';
+import { readNulRecords } from '../../nul-records.js';
 import { isGitDirectory } from '../../repository-layout.js';
 import type { FailedHook, GitRunOptions, GitRunResult } from '../../types.js';
 import { assertCloneSourceAllowed, isLocalCloneSource } from '../../working-directory.js';
@@ -81,25 +82,16 @@ export async function listRecordedSubmodules(
   options: Pick<GitRunOptions, 'timeoutMs'> = {},
 ): Promise<RecordedSubmodule[]> {
   const submodules: RecordedSubmodule[] = [];
-  const decoder = new TextDecoder('utf-8', { ignoreBOM: true });
-  let pending = '';
-  // Streamed: the listing names every tracked file, which can outgrow the output buffer.
-  await getGitRunner().exec(
+  await readNulRecords(
     ['ls-files', '--stage', '-z'],
-    {
-      ...options,
-      cwd: root,
-      onStdoutChunk(chunk) {
-        const records = (pending + decoder.decode(chunk, { stream: true })).split('\0');
-        pending = records.pop() ?? '';
-        for (const record of records) {
-          // `<mode> <commit> <stage>\t<path>`
-          if (!record.startsWith(SUBMODULE_RECORD_PREFIX)) continue;
-          const [, commit = ''] = record.split(' ', 2);
-          submodules.push({ commit, path: record.slice(record.indexOf('\t') + 1) });
-        }
-      },
+    (record) => {
+      // `<mode> <commit> <stage>\t<path>`
+      if (!record.startsWith(SUBMODULE_RECORD_PREFIX)) return;
+      const [, commit = ''] = record.split(' ', 2);
+      submodules.push({ commit, path: record.slice(record.indexOf('\t') + 1) });
     },
+    { ...options, cwd: root },
+    getGitRunner(),
     ctx,
   );
   return submodules;

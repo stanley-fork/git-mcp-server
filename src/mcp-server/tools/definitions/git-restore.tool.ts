@@ -147,7 +147,7 @@ export const gitRestoreTool = tool('git_restore', {
     {
       reason: 'nested_repository',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Restoring the working tree would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      when: 'Restoring the working tree would delete or overwrite files in a nested repository or a submodule checkout (data.paths), which a recovery capture cannot hold.',
       recovery:
         'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
@@ -185,7 +185,7 @@ export const gitRestoreTool = tool('git_restore', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The post-checkout hook failed (its output is in data.hookOutput) and some requested paths (data.paths) do not match the restore source afterwards. data.captures lists what was captured first.',
+      when: 'The post-checkout hook failed (its output is in data.hookOutput) and some requested paths (data.paths) do not match the restore source afterwards. data.captures lists what was captured first. Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery:
         'Fix what data.hookOutput reports, then call git_restore again with the paths in data.paths.',
       thrownBy: 'service',

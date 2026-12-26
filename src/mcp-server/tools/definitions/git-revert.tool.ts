@@ -108,7 +108,7 @@ export const gitRevertTool = tool('git_revert', {
       .array(RecoveryEntrySchema)
       .optional()
       .describe(
-        'Pinned recovery references for at-risk files, or for the work an abort or skip discarded.',
+        'Pinned recovery references for untracked and ignored files that a start, continue, or skip overwrites, or for the work an abort or skip discards.',
       ),
     nextToolSuggestions: nextToolSuggestionsSchema.describe(
       'Pre-filled follow-up tool calls when stopped on conflicts or an empty revert.',
@@ -188,7 +188,7 @@ export const gitRevertTool = tool('git_revert', {
     {
       reason: 'nested_repository',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Starting, skipping, or aborting would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold; a refused skip or abort leaves the revert in progress.',
+      when: 'Starting, continuing, skipping, or aborting would delete or overwrite files in a nested repository or a submodule checkout (data.paths), which a recovery capture cannot hold; a refused continue, skip, or abort leaves the revert where it stopped.',
       recovery:
         'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
@@ -196,7 +196,7 @@ export const gitRevertTool = tool('git_revert', {
     {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
-      when: 'Capturing at-risk files, or the work an abort or skip discards, failed before mutating.',
+      when: 'Capturing files the commits still to apply would overwrite, or the work an abort or skip discards, failed before mutating.',
       recovery:
         "Nothing was changed. Check free disk space and write access to the repository's git directory, then retry.",
       thrownBy: 'service',
@@ -279,7 +279,7 @@ export const gitRevertTool = tool('git_revert', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A git hook stopped the revert as it committed (data.hook, with its output in data.hookOutput). The message says what is staged and whether the revert is still in progress; data.created lists the commits made before it. Or a reference-transaction hook refused to abort; the message says what state it left.',
+      when: 'A git hook stopped the revert as it committed (data.hook, with its output in data.hookOutput). The message says what is staged and whether the revert is still in progress; data.created lists the commits made before it. Or a reference-transaction hook refused to abort; the message says what state it left. Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery:
         "Fix what data.hookOutput reports. Call git_revert { mode: 'abort' } if git_status shows a revert in progress, or git_reset { mode: 'merge' } if it only shows staged changes, then revert again.",
       thrownBy: 'service',

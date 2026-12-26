@@ -82,16 +82,30 @@ const READ_CONFIG = {
 } as const;
 
 /**
- * Pins for what one command changes. A `remote.<name>.prune` or `.pruneTags` outranks the
- * `fetch.*` keys, so the fetches also pass `--no-prune` and `--no-prune-tags`.
+ * What `git diff`, `log`, and `show` report of a submodule with `diff.ignoreSubmodules`
+ * unset. Set by config, since `--ignore-submodules` would also override the `ignore` a
+ * repository gives a submodule in `.gitmodules`. Before git 2.31 an unset `git diff` also
+ * listed a submodule whose only change was untracked files; these do not on any version.
+ */
+const SUBMODULE_DIFF_CONFIG = { 'diff.ignoreSubmodules': 'untracked' } as const;
+
+/**
+ * Pins for what one command changes, or reports where commands differ in their default: with
+ * `diff.ignoreSubmodules` unset, `git status` lists a submodule that only has untracked files
+ * and `git diff` does not. A `remote.<name>.prune` or `.pruneTags` outranks the `fetch.*`
+ * keys, so the fetches also pass `--no-prune` and `--no-prune-tags`.
  */
 const COMMAND_CONFIG: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   apply: { 'apply.whitespace': 'nowarn' },
+  diff: SUBMODULE_DIFF_CONFIG,
   fetch: { 'fetch.prune': 'false', 'fetch.pruneTags': 'false' },
+  log: SUBMODULE_DIFF_CONFIG,
   push: { 'push.followTags': 'false' },
   // The apply backend and `stash apply --index` both run `git apply`.
   rebase: { 'rebase.updateRefs': 'false', 'apply.whitespace': 'nowarn' },
+  show: SUBMODULE_DIFF_CONFIG,
   stash: { 'apply.whitespace': 'nowarn' },
+  status: { 'diff.ignoreSubmodules': 'none' },
 };
 
 /**
@@ -330,6 +344,9 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--ff-only',
       '--no-ff',
       '--squash',
+      '--no-squash',
+      '--commit',
+      '--no-commit',
       '-F',
       '-s',
       '-X',
@@ -345,7 +362,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     ['--file=', '--message=', '--strategy=', '--strategy-option='],
     ['-F'],
   ),
-  'merge-base': policy(['--is-ancestor', '--end-of-options', '--']),
+  'merge-base': policy(['--is-ancestor', '--all', '--end-of-options', '--']),
   'merge-tree': policy(['--write-tree', '--name-only', '-z', '--end-of-options', '--']),
   pull: policy([
     '--ff-only',
@@ -397,17 +414,8 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     ['--format=', '--max-count=', '--skip='],
   ),
   remote: policy(['--push', '--end-of-options', '--']),
-  reset: policy([
-    '--soft',
-    '--mixed',
-    '--hard',
-    '--merge',
-    '--keep',
-    '-q',
-    '--quiet',
-    '--end-of-options',
-    '--',
-  ]),
+  // git before 2.43.1 reads `--end-of-options` on `reset` as a path, so callers pass a full hash and `--`.
+  reset: policy(['--soft', '--mixed', '--hard', '--merge', '--keep', '-q', '--quiet', '--']),
   restore: policy(['--staged', '--worktree', '--'], ['--source=']),
   'rev-list': policy(
     [

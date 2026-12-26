@@ -20,6 +20,7 @@ import type {
   ResolvedRepo,
 } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
+import { readUnrestoredChanges } from '../autostash.js';
 import {
   normalizeCommitMessage,
   readCleanupOverride,
@@ -54,6 +55,8 @@ export interface CommitChangesResult {
   };
   files: DiffFileStat[];
   recovery?: RecoveryEntry[];
+  /** Set when git could not put back changes a merge had set aside. */
+  restoreNotice?: string;
   signed: boolean;
   signingWarning?: string;
   status: StatusCounts;
@@ -108,13 +111,9 @@ export async function commitChanges(
 
     if (input.filesToStage !== undefined) {
       await assertRepoFilePathsInsideBaseDir(repo.root, input.filesToStage, ctx);
-      await runner.exec(
-        ['add', '--', ...input.filesToStage],
-        { cwd: repo.root, isWrite: true },
-        ctx,
-      );
     }
 
+    // Ahead of the staging below, so that a refused pin has changed nothing.
     let amendResult: Pick<CommitChangesResult, 'amended' | 'amendedUpstreamNotice' | 'recovery'> =
       {};
     if (previousHead !== undefined) {
@@ -138,6 +137,14 @@ export async function commitChanges(
             }
           : {}),
       };
+    }
+
+    if (input.filesToStage !== undefined) {
+      await runner.exec(
+        ['add', '--', ...input.filesToStage],
+        { cwd: repo.root, isWrite: true },
+        ctx,
+      );
     }
 
     const configOverrides = await readCleanupOverride(
@@ -195,14 +202,14 @@ export async function commitChanges(
       });
 
     // git rejects `-F` together with `--fixup`, so a fixup's message travels as `--message`.
-    const { signingWarning } =
+    const { result: commitRes, signingWarning } =
       message === undefined
         ? await runCommit(input.amend ? ['--no-edit'] : [])
         : input.fixup !== undefined
           ? await runCommit([`--message=${message}`])
           : await withPrivateTempMessageFile(message, (filePath) => runCommit(['-F', filePath]));
 
-    const [showRes, stats, signed, status] = await Promise.all([
+    const [showRes, stats, signed, status, { notice: restoreNotice }] = await Promise.all([
       runner.exec(
         ['show', '-s', `--format=${buildLogFormat()}`, '--end-of-options', 'HEAD'],
         { cwd: repo.root },
@@ -211,6 +218,7 @@ export async function commitChanges(
       readDiffFileStats(repo.root, { kind: 'commit', ref: 'HEAD' }, ctx, { emptyOnFailure: true }),
       readCommitSigned(repo.root, 'HEAD', runner, ctx),
       getRepositoryStatus(repo, ctx),
+      readUnrestoredChanges(repo, commitRes, undefined, ctx),
     ]);
 
     const [created] = parseLogOutput(showRes.stdout);
@@ -230,6 +238,7 @@ export async function commitChanges(
       signed,
       ...(signingWarning !== undefined ? { signingWarning } : {}),
       status: toStatusCounts(status),
+      ...(restoreNotice !== undefined ? { restoreNotice } : {}),
       ...amendResult,
     };
   });

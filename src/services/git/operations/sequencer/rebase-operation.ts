@@ -16,7 +16,7 @@ import {
   withRepoWriteLock,
 } from '../../git-runner.js';
 import { detectInProgressOperation, readGitDirMarker } from '../../parsers/status.js';
-import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
+import { captureRef } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
 import {
   isSigningFailure,
@@ -30,20 +30,25 @@ import type {
   GitStatusResult,
   RecoveryEntry,
   ResolvedRepo,
+  StatusEntry,
 } from '../../types.js';
+import { describeSetAsideChanges, readUnrestoredChanges } from '../autostash.js';
 import { listCommitsBetween } from '../commit-range.js';
 import { failedHookOf } from '../hook-failure.js';
+import { listCaptures, withCapturesListed } from '../listed-captures.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
 import { listDiffPaths, listRebasedCommits } from '../path-listing.js';
 import { getHeadSha, requireRefSha, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import { listAutostashFiles, listRemainingRebaseFiles } from './incoming-files.js';
 import {
   abortOperationInProgress,
   assertConflictsResolved,
   assertNoOperationInProgress,
   buildEmptyStopSuggestions,
   captureBeforeDiscard,
+  captureIncomingFiles,
   isEmptyReplayOutput,
   requireOperationInProgress,
 } from './operation-state.js';
@@ -85,6 +90,8 @@ export interface RebaseOperationResult {
   conflicts?: ConflictEntry[];
   head: string;
   nextToolSuggestions: NextToolSuggestion[];
+  /** Set when git has not put back changes it set aside as the rebase began. */
+  notice?: string;
   previousHead: string;
   recovery?: RecoveryEntry[];
   result: 'rebased' | 'up-to-date' | 'conflicts' | 'empty' | 'continued' | 'skipped' | 'aborted';
@@ -159,11 +166,15 @@ async function settleRebaseStep(
   if (res.exitCode !== 0) {
     if (after.operation?.kind !== 'rebase') await cleanupRebaseTempDir(repo.gitDir);
     // A start or continue that cannot sign has thrown already; a skip gets here.
-    if (isSigningFailure(res)) throw signingFailedError('rebase', res.stderr);
-    throw classifyGitStderr(res.stderr || res.stdout, {
-      command: 'rebase',
-      exitCode: res.exitCode,
-    });
+    throw listCaptures(
+      isSigningFailure(res)
+        ? signingFailedError('rebase', res.stderr)
+        : classifyGitStderr(res.stderr || res.stdout, {
+            command: 'rebase',
+            exitCode: res.exitCode,
+          }),
+      step.captures,
+    );
   }
 
   await cleanupRebaseTempDir(repo.gitDir);
@@ -187,6 +198,11 @@ async function readReplayed(
     rewritten: replayed.length,
     signed: await readCommitsAllSigned(root, replayed, runner, ctx),
   };
+}
+
+/** Drops the changes inside submodules, which git rebases over and leaves alone. */
+function outsideSubmodules(entries: readonly StatusEntry[]): StatusEntry[] {
+  return entries.filter((entry) => entry.submodule !== true);
 }
 
 /** Performs rebase start (standard, autosquash, or declarative plan), continue, skip, or abort (`git_rebase`). */
@@ -223,7 +239,13 @@ export async function rebaseOperation(
         (await readGitDirMarker(repo.gitDir, 'rebase-apply/orig-head'));
       const aborted = await abortOperationInProgress(
         repo,
-        { kind: 'rebase', tool: 'git_rebase', previousHead, incomingHead: origHead },
+        {
+          kind: 'rebase',
+          tool: 'git_rebase',
+          previousHead,
+          incomingHead: origHead,
+          next: await listAutostashFiles(repo, 'rebase', runner, ctx),
+        },
         runner,
         ctx,
       );
@@ -233,10 +255,21 @@ export async function rebaseOperation(
 
     if (mode === 'continue' || mode === 'skip') {
       const opBefore = await requireOperationInProgress(repo.gitDir, 'rebase', mode);
+      const next = await listRemainingRebaseFiles(repo, previousHead, runner, ctx);
       let recovery: RecoveryEntry[] | undefined;
       let hasStagedPick = false;
       if (mode === 'continue') {
-        const { staged, unstaged } = await assertConflictsResolved(repo, 'rebase', ctx);
+        const { staged, ...status } = await assertConflictsResolved(repo, 'rebase', ctx);
+        const unstaged = outsideSubmodules(status.unstaged);
+        // Ahead of the commit below: a refusal leaves the rebase where it stopped.
+        ({ recovery } = await captureIncomingFiles(
+          repo,
+          'git_rebase',
+          'continue',
+          next,
+          runner,
+          ctx,
+        ));
         // git refuses to continue over unstaged changes, so nothing is committed ahead of that.
         hasStagedPick = staged.length > 0 && unstaged.length === 0;
         // With nothing to commit, `--continue` drops the stopped commit as `--skip` does, unless an interrupted continue committed it.
@@ -251,13 +284,13 @@ export async function rebaseOperation(
         // `--skip` resets the stopped commit away, conflict resolutions included.
         recovery = await captureBeforeDiscard(
           repo,
-          { mode: 'skip', tool: 'git_rebase', previousHead, incomingHead: null },
+          { mode: 'skip', tool: 'git_rebase', previousHead, incomingHead: null, next },
           runner,
           ctx,
         );
         await dropStoppedCommitAmend(repo.gitDir);
       }
-      await requeueStoppedAmend(repo, runner, ctx);
+      await requeueStoppedAmend(repo, mode, runner, ctx);
 
       const runStep = async (): Promise<GitRunResult> => {
         const committed = hasStagedPick
@@ -281,23 +314,23 @@ export async function rebaseOperation(
         );
       };
 
-      const stepRes =
+      const { result: stepRes } = await withCapturesListed(
         mode === 'continue'
-          ? (
-              await runWithSigningFallback({
-                kind: 'commit',
-                phase: 'continue',
-                ctx,
-                run: async () => {
-                  const res = await runStep();
-                  if (isSigningFailure(res)) {
-                    throw signingFailedError('rebase --continue', res.stderr);
-                  }
-                  return res;
-                },
-              })
-            ).result
-          : await runStep();
+          ? runWithSigningFallback({
+              kind: 'commit',
+              phase: 'continue',
+              ctx,
+              run: async () => {
+                const res = await runStep();
+                if (isSigningFailure(res)) {
+                  throw signingFailedError('rebase --continue', res.stderr);
+                }
+                return res;
+              },
+            })
+          : runStep().then((result) => ({ result })),
+        recovery,
+      );
 
       const statusAfter = await getRepositoryStatus(repo, ctx);
       const newHead = statusAfter.head ?? '';
@@ -309,7 +342,15 @@ export async function rebaseOperation(
         input.path,
       );
       if (stop !== undefined) {
-        return { ...stop, head: newHead, previousHead, rewritten: 0, ...recoveryField };
+        const setAside = await describeSetAsideChanges(repo, 'rebase', ctx);
+        return {
+          ...stop,
+          ...setAside,
+          head: newHead,
+          previousHead,
+          rewritten: 0,
+          ...recoveryField,
+        };
       }
 
       return {
@@ -318,7 +359,7 @@ export async function rebaseOperation(
         previousHead,
         ...(await readReplayed(repo.root, opBefore.onto, newHead, runner, ctx)),
         ...recoveryField,
-        nextToolSuggestions: [],
+        ...(await readUnrestoredChanges(repo, stepRes, input.path, ctx)),
       };
     }
 
@@ -367,7 +408,7 @@ export async function rebaseOperation(
     }
 
     const statusBefore = await assertConflictsResolved(repo, 'rebase', ctx, 'start');
-    if (statusBefore.staged.length > 0 || statusBefore.unstaged.length > 0) {
+    if (statusBefore.staged.length > 0 || outsideSubmodules(statusBefore.unstaged).length > 0) {
       throw conflict(
         'Working tree or index has uncommitted changes; commit or stash them before rebasing.',
         {
@@ -470,17 +511,17 @@ export async function rebaseOperation(
       listDiffPaths(repo.root, { from: previousHead, to: targetBaseSha }, runner, ctx),
       listRebasedCommits(repo.root, { base: upstreamSha, tip: previousHead }, runner, ctx),
     ]);
-    const filesCapture = await captureWorkingTreeAndPaths({
-      root: repo.root,
-      gitDir: repo.gitDir,
-      tool: 'git_rebase',
-      mode: 'start',
-      includeTracked: false,
-      incomingPaths: [...basePaths, ...rebased.paths],
-      incomingTrees: [targetBaseSha, ...rebased.commits],
+    const { recovery: filesCapture = [] } = await captureIncomingFiles(
+      repo,
+      'git_rebase',
+      'start',
+      {
+        incomingPaths: [...basePaths, ...rebased.paths],
+        incomingTrees: [targetBaseSha, ...rebased.commits],
+      },
       runner,
       ctx,
-    });
+    );
     const tipCapture = await captureRef({
       root: repo.root,
       tool: 'git_rebase',
@@ -489,8 +530,7 @@ export async function rebaseOperation(
       runner,
       ctx,
     });
-    const recovery: RecoveryEntry[] =
-      filesCapture !== null ? [tipCapture, filesCapture] : [tipCapture];
+    const recovery: RecoveryEntry[] = [tipCapture, ...filesCapture];
 
     const abortPartialRebase = async (): Promise<void> => {
       const partialOp = await detectInProgressOperation(repo.gitDir);
@@ -579,8 +619,11 @@ export async function rebaseOperation(
       signingWarning = outcome.signingWarning;
       statusAfter = await getRepositoryStatus(repo, ctx);
     } catch (err) {
-      await cleanupRebaseTempDir(repo.gitDir);
-      throw err;
+      // A timeout or a cancelled call can leave the rebase stopped, with `exec` lines that still need the plan's files.
+      if ((await detectInProgressOperation(repo.gitDir))?.kind !== 'rebase') {
+        await cleanupRebaseTempDir(repo.gitDir);
+      }
+      throw listCaptures(err, recovery);
     }
 
     const newHead = statusAfter.head ?? '';

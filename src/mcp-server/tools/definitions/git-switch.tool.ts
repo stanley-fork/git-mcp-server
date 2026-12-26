@@ -118,7 +118,9 @@ export const gitSwitchTool = tool('git_switch', {
     notice: z
       .string()
       .optional()
-      .describe('Says that the post-checkout hook failed after the switch, with its output.'),
+      .describe(
+        'Says that the post-checkout hook failed after the switch, with its output, or that uncommitted changes a squash merge had set aside (`merge.autoStash`) are now in the stash.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -192,7 +194,7 @@ export const gitSwitchTool = tool('git_switch', {
     {
       reason: 'nested_repository',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Switching would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      when: 'Switching would delete or overwrite files in a nested repository or a submodule checkout (data.paths), which a recovery capture cannot hold.',
       recovery:
         'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
@@ -279,7 +281,7 @@ export const gitSwitchTool = tool('git_switch', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A git hook stopped the switch or moved HEAD away again (data.hook, with its output in data.hookOutput); the message says what the switch left behind.',
+      when: 'A git hook stopped the switch or moved HEAD away again (data.hook, with its output in data.hookOutput); the message says what the switch left behind. Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery:
         'Fix what data.hookOutput reports, check git_status for files the switch already wrote, then switch again.',
       thrownBy: 'service',

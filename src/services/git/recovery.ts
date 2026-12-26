@@ -4,8 +4,8 @@
  * markers/resolutions), index state, at-risk untracked/ignored files, or
  * replaced refs, and pins them under `refs/git-mcp-server/recovery/`. Any
  * capture failure throws `capture_failed` before the destructive command runs,
- * and a nested repository in its way, which no capture can hold, throws
- * `nested_repository`.
+ * a hook that refuses the recovery ref throws `hook_rejected`, and a nested
+ * repository in its way, which no capture can hold, throws `nested_repository`.
  * @module services/git/recovery
  */
 
@@ -16,10 +16,14 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { internalError, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { type GitRunner, LITERAL_PATHSPECS, redactCredentials } from './git-runner.js';
 import {
+  type EndangeredRepositories,
   findEndangeredRepositories,
   inspectPathDirectories,
   nestedRepositoryError,
+  type SubmoduleTreatment,
 } from './nested-repositories.js';
+import { readNulRecords } from './nul-records.js';
+import { failedHookOf, hookRejectedError } from './operations/hook-failure.js';
 import { RECOVERY_REF_PREFIX } from './parsers/refs.js';
 import type { RecoveryEntry, RecoveryKind } from './types.js';
 
@@ -51,7 +55,9 @@ function errorStderr(error: unknown): string {
   return String(error);
 }
 
+/** `capture_failed` for `step`, except that a hook's refusal of the recovery ref stays `hook_rejected`. */
 function wrapCaptureError(step: string, error: unknown): McpError {
+  if (error instanceof McpError && error.data?.reason === 'hook_rejected') return error;
   const stderr = errorStderr(error);
   return internalError(
     `Recovery capture failed at step "${step}"; nothing was changed: ${stderr}`,
@@ -64,49 +70,100 @@ function wrapCaptureError(step: string, error: unknown): McpError {
   );
 }
 
+/** What the command behind `tool` and `mode` does to a registered submodule in its way. */
+function submoduleTreatment(options: CaptureFilesOptions): SubmoduleTreatment {
+  const { ctx, incomingTrees, mode, root, runner, tool } = options;
+  if (incomingTrees === undefined) {
+    // `stash push --keep-index` goes back to HEAD before it writes the index's files.
+    if (tool === 'git_stash') return { trees: ['HEAD'] };
+    // Before the first commit, restoring both sides is `git rm -r -f`, which deletes the checkout.
+    if (tool === 'git_restore' && mode === 'both') return { removes: true, trees: [] };
+    // What the index records at a submodule's path is the submodule.
+    return { trees: [] };
+  }
+
+  const isMerge =
+    (tool === 'git_merge' && mode === 'start') || (tool === 'git_pull' && mode !== 'rebase');
+  if (isMerge) {
+    return {
+      trees: incomingTrees,
+      readMergeBases: async () => {
+        const bases: string[] = [];
+        for (const tree of incomingTrees) {
+          // Exits 1 for unrelated histories, 128 before the first commit.
+          const res = await runner.exec(
+            ['merge-base', '--all', '--end-of-options', 'HEAD', tree],
+            { cwd: root, allowNonZeroExit: [1, 128] },
+            ctx,
+          );
+          if (res.exitCode === 128) return;
+          bases.push(...res.stdout.split('\n').filter(Boolean));
+        }
+        return bases;
+      },
+    };
+  }
+  if (tool === 'git_cherry_pick' && mode === 'start') {
+    return {
+      trees: incomingTrees,
+      // Each pick merges against the parent of its commit; `mainline` can choose any of them.
+      readMergeBases: async () => {
+        const res = await runner.exec(
+          ['show', '-s', '--format=%P', '--end-of-options', ...incomingTrees],
+          { cwd: root },
+          ctx,
+        );
+        return [...new Set(res.stdout.split(/\s+/).filter(Boolean))];
+      },
+    };
+  }
+  return { trees: incomingTrees };
+}
+
 /**
  * Probes incoming paths with chunked `git ls-files -o -k -z -- <chunk>` (never
  * `--directory`) for the untracked and ignored `files` an incoming git
- * operation would overwrite, and the nested `repositories` it would delete or
- * overwrite files in. A file standing where an incoming directory goes is probed too,
- * since git replaces it; a real directory is not, which keeps a large
- * untracked tree (such as `node_modules/`) out of the probe.
+ * operation would overwrite, and the nested `repositories` and `submodules` it
+ * would delete or overwrite files in. A file standing where an incoming directory
+ * goes is probed too, since git replaces it; a real directory is not, which keeps
+ * a large untracked tree (such as `node_modules/`) out of the probe.
  */
 async function probeAtRiskPaths(
   options: CaptureFilesOptions,
-): Promise<{ files: string[]; repositories: string[] }> {
+): Promise<EndangeredRepositories & { files: string[] }> {
   const { root, runner, ctx } = options;
   const incomingPaths = [...new Set(options.incomingPaths?.filter((p) => p.length > 0))];
-  if (incomingPaths.length === 0) return { files: [], repositories: [] };
+  if (incomingPaths.length === 0) return { files: [], repositories: [], submodules: [] };
   const directories = await inspectPathDirectories(root, incomingPaths);
 
   const files = new Set<string>();
   const untrackedRepositories = new Set<string>();
   for (const chunk of chunkArray([...incomingPaths, ...directories.blocked], LS_FILES_CHUNK_SIZE)) {
-    const res = await runner.exec(
+    await readNulRecords(
       // `-k` adds what `-o` leaves out: a nested repository at a path the index holds as a file.
       ['ls-files', '-o', '-k', '-z', '--', ...chunk],
-      { cwd: root, isWrite: false, env: LITERAL_PATHSPECS },
+      (listed) => {
+        // Git lists a nested repository as one entry ending in a slash, never its files.
+        if (listed.endsWith('/')) untrackedRepositories.add(listed.slice(0, -1));
+        else files.add(listed);
+      },
+      { cwd: root, env: LITERAL_PATHSPECS },
+      runner,
       ctx,
     );
-    for (const token of res.stdout.split('\0')) {
-      // Git lists a nested repository as one entry ending in a slash, never its files.
-      if (token.endsWith('/')) untrackedRepositories.add(token.slice(0, -1));
-      else if (token.length > 0) files.add(token);
-    }
   }
 
-  const repositories = await findEndangeredRepositories({
+  const endangered = await findEndangeredRepositories({
     root,
     runner,
     incomingPaths,
     incomingTrees: options.incomingTrees,
-    blocked: directories.blocked,
     onIncomingPaths: directories.repositories,
+    submodules: submoduleTreatment(options),
     untracked: [...untrackedRepositories],
     ...(ctx !== undefined ? { ctx } : {}),
   });
-  return { files: [...files], repositories };
+  return { files: [...files], ...endangered };
 }
 
 /** Runs `git commit-tree`, retrying with fallback recovery identity if git has no user configured. */
@@ -140,7 +197,8 @@ async function runCommitTree(
 
 /**
  * Pins an object hash under a unique create-only recovery reference:
- * `refs/git-mcp-server/recovery/<epoch-ms>-<tool>-<kind>-<shortHash>`.
+ * `refs/git-mcp-server/recovery/<epoch-ms>-<tool>-<kind>-<shortHash>`. Throws
+ * `hook_rejected` when a hook refuses it.
  */
 async function pinRecoveryRef(
   root: string,
@@ -157,11 +215,24 @@ async function pinRecoveryRef(
     const refName = `${RECOVERY_REF_PREFIX}${epochMs}-${tool}-${kind}-${shortHash}`;
     const res = await runner.exec(
       ['update-ref', refName, hash, ''],
-      { cwd: root, isWrite: true, allowNonZeroExit: [1, 128] },
+      {
+        cwd: root,
+        isWrite: true,
+        allowNonZeroExit: [1, 128],
+        blockingHooks: ['reference-transaction'],
+      },
       ctx,
     );
     if (res.exitCode === 0) {
       return refName;
+    }
+    const hook = failedHookOf(res);
+    if (hook !== undefined) {
+      throw hookRejectedError(res, hook, {
+        command: 'update-ref',
+        state: `${tool} pins a recovery ref before it changes anything, and the hook refused that ref, so nothing was changed.`,
+        hint: `Fix what data.hookOutput reports, or let the hook accept refs under ${RECOVERY_REF_PREFIX}, then retry the call.`,
+      });
     }
     // Same-millisecond ref collision: advance timestamp by 1 ms and retry.
     if (res.stderr.toLowerCase().includes('already exists') && attempt < 4) {
@@ -204,8 +275,9 @@ export interface CaptureFilesOptions {
  *
  * Returns `null` only when `includeTracked` is false and no at-risk untracked
  * paths exist to capture. Throws `nested_repository`, before capturing, when
- * the operation would delete or overwrite files in a nested repository, and
- * `capture_failed` on any failure.
+ * the operation would delete or overwrite files in a nested repository,
+ * `hook_rejected` when a hook refuses the recovery ref, and `capture_failed`
+ * on any other failure.
  */
 export async function captureWorkingTreeAndPaths(
   options: CaptureFilesOptions,
@@ -215,7 +287,9 @@ export async function captureWorkingTreeAndPaths(
   const atRisk = await probeAtRiskPaths(options).catch((error: unknown) => {
     throw wrapCaptureError('probe-at-risk-paths', error);
   });
-  if (atRisk.repositories.length > 0) throw nestedRepositoryError(tool, atRisk.repositories);
+  if (atRisk.repositories.length > 0 || atRisk.submodules.length > 0) {
+    throw nestedRepositoryError(tool, atRisk.repositories, atRisk.submodules);
+  }
   const untrackedToCapture = [
     ...new Set([...atRisk.files, ...(options.explicitUntrackedPaths ?? [])]),
   ];
@@ -257,24 +331,20 @@ export async function captureWorkingTreeAndPaths(
       let indexCommitSha: string | undefined;
       if (headSha) {
         currentStep = 'index-commit';
-        const unmergedRes = await runner.exec(
+        const unmerged = new Set<string>();
+        await readNulRecords(
           ['ls-files', '--unmerged', '-z'],
-          { cwd: root, isWrite: false },
+          (record) => unmerged.add(record.slice(record.indexOf('\t') + 1)),
+          { cwd: root },
+          runner,
           ctx,
         );
-        const unmergedPaths = [
-          ...new Set(
-            unmergedRes.stdout
-              .split('\0')
-              .filter(Boolean)
-              .map((entry) => entry.slice(entry.indexOf('\t') + 1)),
-          ),
-        ];
+        const unmergedPaths = [...unmerged];
         // write-tree refuses unmerged entries: each conflicted path takes HEAD's
         // version in the snapshot, while staged (stage-0) resolutions keep theirs.
         for (const chunk of chunkArray(unmergedPaths, LS_FILES_CHUNK_SIZE)) {
           await runner.exec(
-            ['reset', '-q', '--end-of-options', headSha, '--', ...chunk],
+            ['reset', '-q', headSha, '--', ...chunk],
             { cwd: root, isWrite: true, env: tmpEnv },
             ctx,
           );
@@ -367,7 +437,8 @@ export interface CaptureRefOptions {
 
 /**
  * Pins an existing object (`tip`, `stash`, or `tag`) under a create-only
- * `refs/git-mcp-server/recovery/` reference. Throws `capture_failed` on error.
+ * `refs/git-mcp-server/recovery/` reference. Throws `hook_rejected` when a hook
+ * refuses it and `capture_failed` on any other error.
  */
 export async function captureRef(options: CaptureRefOptions): Promise<RecoveryEntry> {
   try {

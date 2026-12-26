@@ -114,7 +114,12 @@ export const gitCommitTool = tool('git_commit', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
-    notice: z.string().optional().describe('Operational notice, such as amending a pushed commit.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Operational notice: the amended commit was already pushed, or git could not put back uncommitted changes that a merge had set aside (`merge.autoStash`).',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -225,7 +230,7 @@ export const gitCommitTool = tool('git_commit', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A pre-commit, prepare-commit-msg, or commit-msg hook exited non-zero, or a reference-transaction hook refused to move the branch (its output is in data.hookOutput).',
+      when: 'A pre-commit, prepare-commit-msg, or commit-msg hook exited non-zero, or a reference-transaction hook refused to move the branch (its output is in data.hookOutput). Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery:
         'Fix what the hook reports and retry, or pass noVerify: true to skip the pre-commit and commit-msg hooks.',
       thrownBy: 'service',
@@ -282,7 +287,7 @@ export const gitCommitTool = tool('git_commit', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
-    const { amendedUpstreamNotice, ...result } = await commitChanges(
+    const { amendedUpstreamNotice, restoreNotice, ...result } = await commitChanges(
       repo,
       {
         ...(input.message !== undefined ? { message: input.message } : {}),
@@ -298,9 +303,8 @@ export const gitCommitTool = tool('git_commit', {
       ctx,
     );
 
-    if (amendedUpstreamNotice !== undefined) {
-      ctx.enrich({ notice: amendedUpstreamNotice });
-    }
+    const notices = [amendedUpstreamNotice, restoreNotice].filter((text) => text !== undefined);
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return result;
   },

@@ -24,7 +24,9 @@ import type {
   RepoSnapshot,
   ResolvedRepo,
 } from '../../types.js';
+import { describeStashedChanges, readSetAsideChanges } from '../autostash.js';
 import { failedHookOf, hookFailedAfterNotice, hookRejectedError } from '../hook-failure.js';
+import { listCaptures, withCapturesListed } from '../listed-captures.js';
 import { listDiffPaths, listTreePaths } from '../path-listing.js';
 import { resolveRefSha } from '../ref-resolution.js';
 import { getRecentCommits } from '../repo-snapshot.js';
@@ -153,7 +155,10 @@ export async function switchBranch(
   const runner = getGitRunner();
 
   return await withRepoWriteLock(repo.root, async () => {
-    const statusBefore = await getRepositoryStatus(repo, ctx);
+    const [statusBefore, setAside] = await Promise.all([
+      getRepositoryStatus(repo, ctx),
+      readSetAsideChanges(repo, 'merge', ctx),
+    ]);
     if (statusBefore.operation !== undefined) {
       throw conflict(
         `Cannot switch branches while a ${statusBefore.operation.kind} is in progress.`,
@@ -242,17 +247,21 @@ export async function switchBranch(
       args.push('--end-of-options', input.target);
     }
 
-    const res = await runner.exec(
-      args,
-      {
-        cwd: repo.root,
-        isWrite: true,
-        allowNonZeroExit: [1, 128],
-        blockingHooks: ['post-checkout', 'reference-transaction'],
-      },
-      ctx,
+    const res = await withCapturesListed(
+      runner.exec(
+        args,
+        {
+          cwd: repo.root,
+          isWrite: true,
+          allowNonZeroExit: [1, 128],
+          blockingHooks: ['post-checkout', 'reference-transaction'],
+        },
+        ctx,
+      ),
+      recovery,
     );
 
+    const notices: string[] = [];
     const failedHook = failedHookOf(res);
     if (failedHook !== undefined) {
       const after = await getRepositoryStatus(repo, ctx);
@@ -267,7 +276,7 @@ export async function switchBranch(
           recovery,
         });
       }
-      ctx.enrich.notice(hookFailedAfterNotice('The switch', res, failedHook));
+      notices.push(hookFailedAfterNotice('The switch', res, failedHook));
     } else if (res.exitCode !== 0) {
       // Git had nothing to check out: no ref has the name, and it does not choose between remotes.
       if (tracking !== undefined && tracking.guess === null && tracking.candidates.length > 1) {
@@ -296,17 +305,23 @@ export async function switchBranch(
           { reason: 'branch_checked_out', branch: input.target },
         );
       }
-      throw classifyGitStderr(res.stderr, {
-        command: 'switch',
-        exitCode: res.exitCode,
-        refExists: { reason: 'branch_exists', branch: input.target },
-      });
+      throw listCaptures(
+        classifyGitStderr(res.stderr, {
+          command: 'switch',
+          exitCode: res.exitCode,
+          refExists: { reason: 'branch_exists', branch: input.target },
+        }),
+        recovery,
+      );
     }
 
-    const [statusAfter, recentCommits] = await Promise.all([
+    const [statusAfter, recentCommits, stashedNotice] = await Promise.all([
       getRepositoryStatus(repo, ctx),
       getRecentCommits(repo.root, 3, ctx),
+      describeStashedChanges(repo, setAside, ctx),
     ]);
+    if (stashedNotice !== undefined) notices.unshift(stashedNotice);
+    if (notices.length > 0) ctx.enrich.notice(notices.join('\n\n'));
 
     return {
       branch: statusAfter.branch,

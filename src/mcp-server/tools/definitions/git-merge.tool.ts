@@ -93,7 +93,9 @@ export const gitMergeTool = tool('git_merge', {
     strategy: z
       .enum(['ort', 'recursive', 'octopus', 'ours', 'subtree'])
       .optional()
-      .describe('For `mode: "start"`, git merge strategy (`-s`).'),
+      .describe(
+        'For `mode: "start"`, git merge strategy (`-s`), in place of one in `branch.<name>.mergeOptions`.',
+      ),
     strategyOption: z
       .enum(['ours', 'theirs'])
       .optional()
@@ -127,7 +129,9 @@ export const gitMergeTool = tool('git_merge', {
     conflicts: z
       .array(MergeConflictSchema)
       .optional()
-      .describe('Conflicted files when the merge or preview encountered conflicts.'),
+      .describe(
+        'Conflicted files when the merge or preview encountered conflicts, or when putting back changes git had set aside did (`notice` says so).',
+      ),
     wouldConflict: z
       .boolean()
       .optional()
@@ -153,7 +157,9 @@ export const gitMergeTool = tool('git_merge', {
     notice: z
       .string()
       .optional()
-      .describe('Says that `message` was not used because no merge commit was created.'),
+      .describe(
+        'Says that `message` was not used because no merge commit was created, or where uncommitted changes are that git set aside for the merge (`merge.autoStash`) and has not put back.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -227,7 +233,7 @@ export const gitMergeTool = tool('git_merge', {
     {
       reason: 'nested_repository',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Starting or aborting would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold; a refused abort leaves the merge in progress.',
+      when: 'Starting, continuing, or aborting would delete or overwrite files in a nested repository or a submodule checkout (data.paths), which a recovery capture cannot hold; a refused continue or abort leaves the merge in progress.',
       recovery:
         'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
@@ -311,7 +317,7 @@ export const gitMergeTool = tool('git_merge', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress. Or a reference-transaction hook (data.hook) refused to move the branch or to abort; the message says what state it left.',
+      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress. Or a reference-transaction hook (data.hook) refused to move the branch or to abort; the message says what state it left. Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery:
         "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }.",
       thrownBy: 'service',

@@ -10,7 +10,9 @@ import { getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
 import type { RecoveryEntry, ResolvedRepo } from '../../types.js';
+import { describeStashedChanges, readSetAsideChanges } from '../autostash.js';
 import { failedHookOf, hookFailedAfterNotice, hookRejectedError } from '../hook-failure.js';
+import { withCapturesListed } from '../listed-captures.js';
 import { listDiffPaths, listTreePaths } from '../path-listing.js';
 import { getHeadSha, requireRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
@@ -64,9 +66,10 @@ export async function resetRepository(
   const runner = getGitRunner();
 
   return await withRepoWriteLock(repo.root, async () => {
-    const [previousHead, statusBefore] = await Promise.all([
+    const [previousHead, statusBefore, setAside] = await Promise.all([
       getHeadSha(repo.root, ctx),
       getRepositoryStatus(repo, ctx),
+      readSetAsideChanges(repo, 'merge', ctx),
     ]);
 
     // Resetting an unborn branch to its own HEAD has no target commit to resolve.
@@ -153,18 +156,23 @@ export async function resetRepository(
 
     const args: string[] = ['reset', `--${mode}`];
     if (targetSha !== null) {
-      args.push('--end-of-options', targetSha);
+      args.push(targetSha, '--');
     }
-    const res = await runner.exec(
-      args,
-      { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
-      ctx,
+    const res = await withCapturesListed(
+      runner.exec(
+        args,
+        { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
+        ctx,
+      ),
+      recovery,
     );
 
-    const [headAfter, statusAfter] = await Promise.all([
+    const [headAfter, statusAfter, stashedNotice] = await Promise.all([
       getHeadSha(repo.root, ctx),
       getRepositoryStatus(repo, ctx),
+      describeStashedChanges(repo, setAside, ctx),
     ]);
+    const notices = stashedNotice !== undefined ? [stashedNotice] : [];
 
     // git resets the index and files first and moves HEAD last, updating it even to the commit it is on.
     const failedHook = failedHookOf(res);
@@ -177,8 +185,9 @@ export async function resetRepository(
           hint: `Fix what data.hookOutput reports, then call git_reset again with ${RESET_LEFTOVERS[mode].retry}.${RESET_LEFTOVERS[mode].undo}`,
         });
       }
-      ctx.enrich.notice(hookFailedAfterNotice('The reset', res, failedHook));
+      notices.push(hookFailedAfterNotice('The reset', res, failedHook));
     }
+    if (notices.length > 0) ctx.enrich.notice(notices.join('\n\n'));
 
     const statusChanged = diffStatusChangedPaths(statusBefore, statusAfter);
     const filesAffected = [...new Set([...diffPaths, ...statusChanged])].sort();

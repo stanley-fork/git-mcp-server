@@ -15,6 +15,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { resetServerConfig } from '@/config/server-config.js';
 import { gitBranchTool } from '@/mcp-server/tools/definitions/git-branch.tool.js';
 import { gitCherryPickTool } from '@/mcp-server/tools/definitions/git-cherry-pick.tool.js';
+import { gitCleanTool } from '@/mcp-server/tools/definitions/git-clean.tool.js';
 import { gitCloneTool } from '@/mcp-server/tools/definitions/git-clone.tool.js';
 import { gitCommitTool } from '@/mcp-server/tools/definitions/git-commit.tool.js';
 import { gitFetchTool } from '@/mcp-server/tools/definitions/git-fetch.tool.js';
@@ -22,9 +23,12 @@ import { gitMergeTool } from '@/mcp-server/tools/definitions/git-merge.tool.js';
 import { gitPullTool } from '@/mcp-server/tools/definitions/git-pull.tool.js';
 import { gitPushTool } from '@/mcp-server/tools/definitions/git-push.tool.js';
 import { gitRebaseTool } from '@/mcp-server/tools/definitions/git-rebase.tool.js';
+import { gitRemoteTool } from '@/mcp-server/tools/definitions/git-remote.tool.js';
 import { gitResetTool } from '@/mcp-server/tools/definitions/git-reset.tool.js';
 import { gitRestoreTool } from '@/mcp-server/tools/definitions/git-restore.tool.js';
 import { gitRevertTool } from '@/mcp-server/tools/definitions/git-revert.tool.js';
+import { gitStashTool } from '@/mcp-server/tools/definitions/git-stash.tool.js';
+import { gitStatusTool } from '@/mcp-server/tools/definitions/git-status.tool.js';
 import { gitSwitchTool } from '@/mcp-server/tools/definitions/git-switch.tool.js';
 import { gitTagTool } from '@/mcp-server/tools/definitions/git-tag.tool.js';
 import { gitWorktreeTool } from '@/mcp-server/tools/definitions/git-worktree.tool.js';
@@ -40,6 +44,7 @@ import {
   type ContractResult,
   errorOf,
   structuredOf as structured,
+  successOf,
   textOf,
 } from '../helpers/tool-result.js';
 
@@ -745,6 +750,9 @@ describe('Failing hooks (real git)', () => {
       );
     const allow = (): Promise<void> =>
       fs.rm(path.join(repo.dir, '.git', 'hooks', 'reference-transaction'));
+    /** Makes every recovery pin fail without a hook: no ref can be created below the name of another. */
+    const blockPins = (): string => repo.git(['update-ref', 'refs/git-mcp-server', 'HEAD']);
+    const unblockPins = (): string => repo.git(['update-ref', '-d', 'refs/git-mcp-server']);
     const REFUSED = 'reference-transaction';
     const refs = (): string => repo.git(['for-each-ref', '--format=%(refname) %(objectname)']);
 
@@ -797,6 +805,48 @@ describe('Failing hooks (real git)', () => {
         const retried = await call(tool, args);
         expect(retried.isError, `${label}: ${textOf(retried)}`).not.toBe(true);
       }
+    });
+
+    it('every tool that pins a recovery ref first reports a hook that refuses it, with nothing changed', async () => {
+      const feat = repo.git(['rev-parse', 'HEAD']).trim();
+      repo.git(['switch', '-q', '-c', 'top']);
+      await repo.commitFile('b.txt', 'b\n', 'feat: b');
+      repo.git(['switch', '-q', 'side']);
+      await repo.commitFile('ignored.txt', 'theirs\n', 'feat: tracks ignored.txt');
+      repo.git(['switch', '-q', 'main']);
+      repo.git(['tag', 'v0']);
+      repo.git(['branch', 'gone']);
+      await repo.writeFile('.git/info/exclude', 'ignored.txt\n');
+      await repo.writeFile('ignored.txt', 'mine\n');
+      await repo.writeFile('new.txt', 'new\n');
+      const state = (): string =>
+        [refs(), repo.git(['status', '--porcelain']), repo.git(['stash', 'list'])].join('\n');
+      const cases = [
+        [gitResetTool, 'main', { mode: 'soft', target: 'HEAD~1' }],
+        [gitBranchTool, 'main', { mode: 'delete', name: 'gone', force: true }],
+        [gitTagTool, 'main', { mode: 'delete', name: 'v0' }],
+        [gitCommitTool, 'main', { message: 'feat: again', amend: true }],
+        [gitCommitTool, 'main', { amend: true, filesToStage: ['new.txt'] }],
+        [gitSwitchTool, 'main', { target: 'side' }],
+        [gitMergeTool, 'main', { ref: 'side' }],
+        [gitCherryPickTool, 'main', { commits: ['side'] }],
+        [gitRebaseTool, 'top', { upstream: 'side' }],
+      ] as const;
+      for (const [tool, on, args] of cases) {
+        repo.git(['switch', '-q', on]);
+        const before = state();
+        await refuse('refs/git-mcp-server/*');
+        const result = await call(tool, args);
+        const data = expectHookRejected(result, REFUSED);
+        expect(errorOf(result).message, tool.name).toContain('nothing was changed');
+        expect(data.recovery?.hint, tool.name).toContain('refs/git-mcp-server/recovery/');
+        expect(state(), tool.name).toBe(before);
+        expect(await read('ignored.txt'), tool.name).toBe('mine\n');
+        await allow();
+      }
+      const retried = await call(gitSwitchTool, { target: 'side' });
+      expect(structured(retried)).toMatchObject({ recovery: [{ paths: ['ignored.txt'] }] });
+      expect(repo.git(['rev-parse', 'main']).trim()).toBe(feat);
     });
 
     it('git_switch says which half was done, and both ways on work', async () => {
@@ -876,7 +926,10 @@ describe('Failing hooks (real git)', () => {
       await refuse('refs/remotes/origin/side');
       const single = expectHookRejected(await call(gitFetchTool, { remote: 'origin' }), REFUSED);
       expect(single).toMatchObject({ remotes: ['origin'] });
-      expect(single).not.toHaveProperty('updated');
+      // Older git moves the refs one by one, so the one the hook accepted is there.
+      const moved = repo.git(['for-each-ref', '--format=%(refname)', 'refs/remotes/origin/']);
+      const updated = (single.updated ?? []) as Array<{ ref: string }>;
+      expect(updated.map(({ ref }) => ref)).toEqual(moved.split('\n').filter(Boolean));
 
       const all = await call(gitFetchTool, { all: true });
       const data = expectHookRejected(all, REFUSED);
@@ -1028,6 +1081,479 @@ describe('Failing hooks (real git)', () => {
       expect(repo.git(['status', '--porcelain'])).toBe('');
       expect(subject()).toBe('feat: main');
     });
+
+    describe('git_stash', () => {
+      /** Every ref git updates in a stash push after it has saved the entry, whichever version asks about it. */
+      const AFTER_SAVING = 'HEAD|ORIG_HEAD|AUTO_MERGE|refs/heads/main';
+      const entries = (): string[] =>
+        repo.git(['stash', 'list', '--format=%H']).split('\n').filter(Boolean);
+      const porcelain = (): string[] =>
+        repo.git(['status', '--porcelain', '-uall']).split('\n').filter(Boolean);
+      const exists = (file: string): Promise<boolean> =>
+        fs.access(path.join(repo.dir, file)).then(
+          () => true,
+          () => false,
+        );
+      const stash = (args: Record<string, unknown>) => call(gitStashTool, args);
+
+      /** An edited, a staged new, and an untracked file. */
+      const makeChanges = async (): Promise<void> => {
+        await repo.writeFile('a.txt', 'edited\n');
+        await repo.writeFile('new.txt', 'new\n');
+        repo.git(['add', 'new.txt']);
+        await repo.writeFile('un.txt', 'untracked\n');
+      };
+      const CHANGES = [' M a.txt', 'A  new.txt', '?? un.txt'];
+
+      it.each([
+        {},
+        { includeUntracked: true },
+        { keepIndex: true },
+        { includeUntracked: true, paths: ['a.txt', 'un.txt'] },
+      ])('push %j says nothing was stashed when the entry is refused', async (args) => {
+        await makeChanges();
+        await refuse('refs/stash');
+        const result = await stash({ mode: 'push', ...args });
+        expectHookRejected(result, REFUSED);
+        expect(errorOf(result).message).toContain('Nothing was stashed');
+        expect(entries()).toEqual([]);
+        expect(porcelain()).toEqual(CHANGES);
+
+        await allow();
+        expect((await stash({ mode: 'push', ...args })).isError).not.toBe(true);
+        expect(entries()).toHaveLength(1);
+        expect(await read('a.txt')).toBe('main\n');
+      });
+
+      it('push is complete when the hook refuses what git updates after saving', async () => {
+        await makeChanges();
+        await refuse(AFTER_SAVING);
+        const result = await stash({ mode: 'push', includeUntracked: true });
+        expect(expectHookNotice(result, REFUSED)).toContain('The stash is complete');
+        expect(structured(result)).toMatchObject({
+          stash: { hash: entries()[0] },
+          status: { isClean: true },
+        });
+        expect(porcelain()).toEqual([]);
+      });
+
+      it('push with keepIndex says the index was not kept, and starts over from a pop', async () => {
+        await makeChanges();
+        await refuse(AFTER_SAVING);
+        const result = await stash({ mode: 'push', keepIndex: true });
+        const data = expectHookRejected(result, REFUSED);
+        expect(errorOf(result).message).toContain('staged changes were not put back');
+        expect(data.recovery?.hint).toContain("mode: 'pop', restoreIndex: true");
+        expect(entries()).toHaveLength(1);
+        expect(porcelain()).toEqual(['?? un.txt']);
+
+        await allow();
+        expect((await stash({ mode: 'pop', restoreIndex: true })).isError).not.toBe(true);
+        expect(porcelain()).toEqual(CHANGES);
+        expect((await stash({ mode: 'push', keepIndex: true })).isError).not.toBe(true);
+        expect(porcelain()).toEqual(['A  new.txt', '?? un.txt']);
+        expect(entries()).toHaveLength(1);
+      });
+
+      it('push with keepIndex is complete when post-checkout, which git runs last, fails', async () => {
+        await makeChanges();
+        await hook('post-checkout');
+        const result = await stash({ mode: 'push', keepIndex: true });
+        expectHookNotice(result, 'post-checkout');
+        expect(structured(result)).toMatchObject({ stash: { hash: entries()[0] } });
+        expect(porcelain()).toEqual(['A  new.txt', '?? un.txt']);
+      });
+
+      it.each([{ mode: 'pop', restoreIndex: true }, { mode: 'apply' }])(
+        "%j names what a refusal left applied, and the way back keeps the caller's own changes",
+        async (args) => {
+          const isIndexRestored = args.restoreIndex === true;
+          await repo.commitFile('b.txt', 'b\n', 'feat: b');
+          await repo.commitFile('gone.txt', 'gone\n', 'feat: gone');
+          await repo.writeFile('a.txt', 'edited\n');
+          await repo.writeFile('b.txt', 'staged\n');
+          await repo.writeFile('dir/[n].txt', 'new\n');
+          await repo.writeFile('dir/a\\b.txt', 'new\n');
+          repo.git(['add', 'b.txt', 'dir']);
+          repo.git(['rm', '-q', 'gone.txt']);
+          await repo.writeFile('un.txt', 'untracked\n');
+          repo.git(['stash', 'push', '-q', '-u']);
+          await repo.writeFile('README.md', 'mine\n');
+          await repo.writeFile('mine.txt', 'mine\n');
+          // Some versions (2.47 and 2.54 among them) refuse to restore an index over a file the caller staged.
+          if (!isIndexRestored) repo.git(['add', 'mine.txt']);
+          // The names of the added files are also globs that match these.
+          await repo.writeFile('dir/n.txt', 'mine\n');
+          await repo.writeFile('dir/ab.txt', 'mine\n');
+          const own = isIndexRestored
+            ? [' M README.md', '?? dir/ab.txt', '?? dir/n.txt', '?? mine.txt']
+            : [' M README.md', 'A  mine.txt', '?? dir/ab.txt', '?? dir/n.txt'];
+          expect(porcelain()).toEqual(own);
+
+          await refuse('AUTO_MERGE');
+          const result = await stash(args);
+          const data = expectHookRejected(result, REFUSED);
+          const { message } = errorOf(result);
+          expect(message).toContain('partly applied');
+          expect(message).toContain('1 of its 1 untracked files');
+          expect(data.changed).toEqual(['a.txt', 'b.txt', 'gone.txt']);
+          expect(data.added).toHaveLength(2);
+          for (const file of [...(data.changed as string[]), ...(data.added as string[])]) {
+            expect(message).toContain(file);
+          }
+          expect(entries()).toHaveLength(1);
+          expect(await read('a.txt')).toBe('edited\n');
+          expect(await exists('un.txt')).toBe(false);
+
+          await allow();
+          expect(data.recovery?.hint).toMatch(
+            /git_clean \{.*data\.added.*git_restore \{.*data\.changed/,
+          );
+          successOf(
+            await call(gitCleanTool, { paths: data.added, preview: false, confirmed: true }),
+          );
+          successOf(await call(gitRestoreTool, { paths: data.changed, target: 'worktree' }));
+          expect(porcelain()).toEqual(own);
+
+          successOf(await stash(args));
+          expect(porcelain()).toEqual(
+            isIndexRestored
+              ? [
+                  ' M README.md',
+                  ' M a.txt',
+                  'M  b.txt',
+                  'A  dir/[n].txt',
+                  'A  "dir/a\\\\b.txt"',
+                  'D  gone.txt',
+                  '?? dir/ab.txt',
+                  '?? dir/n.txt',
+                  '?? mine.txt',
+                  '?? un.txt',
+                ]
+              : [
+                  ' M README.md',
+                  ' M a.txt',
+                  ' M b.txt',
+                  'A  dir/[n].txt',
+                  'A  "dir/a\\\\b.txt"',
+                  ' D gone.txt',
+                  'A  mine.txt',
+                  '?? dir/ab.txt',
+                  '?? dir/n.txt',
+                  '?? un.txt',
+                ],
+          );
+          expect(entries()).toHaveLength(args.mode === 'pop' ? 0 : 1);
+        },
+      );
+
+      it('a refused apply that conflicts leads back to the conflict', async () => {
+        await repo.writeFile('a.txt', 'stashed\n');
+        repo.git(['stash', 'push', '-q']);
+        await repo.commitFile('a.txt', 'moved on\n', 'feat: moved on');
+        await refuse('AUTO_MERGE');
+        const data = expectHookRejected(await stash({ mode: 'apply' }), REFUSED);
+        expect(data).toMatchObject({ changed: ['a.txt'] });
+        expect(data).not.toHaveProperty('added');
+        expect(await read('a.txt')).toContain('<<<<<<<');
+
+        await allow();
+        successOf(await call(gitRestoreTool, { paths: data.changed, target: 'worktree' }));
+        expect(successOf(await stash({ mode: 'apply' }))).toMatchObject({
+          conflicts: [{ path: 'a.txt' }],
+        });
+      });
+
+      it("a refused apply leaves the caller's edit to a file the stash had nothing new for off the list", async () => {
+        await repo.writeFile('a.txt', 'same\n');
+        await repo.writeFile('README.md', 'stashed\n');
+        repo.git(['stash', 'push', '-q']);
+        await repo.commitFile('a.txt', 'same\n', 'feat: same');
+        await repo.writeFile('a.txt', 'same\nmine\n');
+        await refuse('AUTO_MERGE');
+        const data = expectHookRejected(await stash({ mode: 'apply' }), REFUSED);
+        expect(data.changed).toEqual(['README.md']);
+        expect(await read('a.txt')).toBe('same\nmine\n');
+      });
+
+      it('a refused apply that had nothing tracked to write says so, and just runs again', async () => {
+        await repo.writeFile('a.txt', 'same\n');
+        await repo.writeFile('un.txt', 'untracked\n');
+        repo.git(['stash', 'push', '-q', '-u']);
+        await repo.commitFile('a.txt', 'same\n', 'feat: same');
+        await refuse('AUTO_MERGE');
+        const result = await stash({ mode: 'pop' });
+        const data = expectHookRejected(result, REFUSED);
+        expect(errorOf(result).message).toContain('Nothing from the stash was applied');
+        expect(data.recovery?.hint).not.toContain('git_restore');
+        expect(porcelain()).toEqual([]);
+        await allow();
+        successOf(await stash({ mode: 'pop' }));
+        expect(porcelain()).toEqual(['?? un.txt']);
+        expect(entries()).toEqual([]);
+      });
+
+      it.each(['hook', 'failure'])(
+        'pop says the stash was applied when a %s stops the pin that follows, and a drop finishes it',
+        async (cause) => {
+          await repo.writeFile('a.txt', 'edited\n');
+          repo.git(['stash', 'push', '-q']);
+          const [hash] = entries();
+          if (cause === 'hook') await refuse('refs/git-mcp-server/*');
+          else blockPins();
+          const result = await stash({ mode: 'pop' });
+          const { data, message } = errorOf(result);
+          expect(data?.reason).toBe(cause === 'hook' ? 'hook_rejected' : 'capture_failed');
+          expect(message).toContain('The stash was applied');
+          expect(textOf(result)).not.toContain('othing was changed');
+          expect(data?.recovery?.hint).toContain(`mode: 'drop', stash: '${hash}'`);
+          expect(await read('a.txt')).toBe('edited\n');
+          expect(entries()).toEqual([hash]);
+
+          if (cause === 'hook') await allow();
+          else unblockPins();
+          expect(successOf(await stash({ mode: 'drop', stash: hash }))).toMatchObject({
+            dropped: [{ hash }],
+            recovery: [{ kind: 'stash', hash }],
+          });
+          expect(entries()).toEqual([]);
+          expect(await read('a.txt')).toBe('edited\n');
+        },
+      );
+
+      it.each(['pop', 'drop'])(
+        '%s of the last entry is complete when refs/stash is refused, which git asks about once the entry is gone',
+        async (mode) => {
+          await repo.writeFile('a.txt', 'edited\n');
+          repo.git(['stash', 'push', '-q']);
+          const [hash] = entries();
+          await refuse('refs/stash');
+          const result = await stash({ mode });
+          expect(expectHookNotice(result, REFUSED)).toContain('refs/stash');
+          expect(structured(result)).toMatchObject({
+            dropped: [{ hash }],
+            recovery: [{ kind: 'stash', hash }],
+          });
+          expect(entries()).toEqual([]);
+          expect(structured(await call(gitStatusTool, {}))).toMatchObject({ stashCount: 0 });
+
+          await allow();
+          await repo.writeFile('a.txt', 'again\n');
+          successOf(await stash({ mode: 'push' }));
+          expect(entries()).toHaveLength(1);
+          successOf(await stash({ mode: 'drop' }));
+          expect(refs()).not.toContain('refs/stash');
+        },
+      );
+
+      it.each(['drop', 'clear'])('%s changes nothing when the pin is refused', async (mode) => {
+        await repo.writeFile('a.txt', 'edited\n');
+        repo.git(['stash', 'push', '-q']);
+        const before = refs();
+        await refuse('refs/git-mcp-server/*');
+        const result = await stash({ mode });
+        expectHookRejected(result, REFUSED);
+        expect(errorOf(result).message).toContain('nothing was changed');
+        expect(entries()).toHaveLength(1);
+        expect(refs()).toBe(before);
+        await allow();
+        successOf(await stash({ mode }));
+        expect(entries()).toEqual([]);
+      });
+
+      it('clear says every entry is still there, and clears them once allowed', async () => {
+        for (const text of ['one\n', 'two\n']) {
+          await repo.writeFile('a.txt', text);
+          repo.git(['stash', 'push', '-q']);
+        }
+        const before = entries();
+        await refuse('refs/stash');
+        const result = await stash({ mode: 'clear' });
+        const data = expectHookRejected(result, REFUSED);
+        expect(errorOf(result).message).toContain('2 stash entries are still listed');
+        expect((data.captures as Array<{ hash: string }>).map(({ hash }) => hash)).toEqual(before);
+        expect(entries()).toEqual(before);
+        await allow();
+        successOf(await stash({ mode: 'clear' }));
+        expect(entries()).toEqual([]);
+      });
+
+      it('keeps the reason of a failure the hook had no part in', async () => {
+        await repo.writeFile('a.txt', 'stashed\n');
+        repo.git(['stash', 'push', '-q']);
+        // `git stash apply --index` runs a `git reset` on some versions and ignores how it ends.
+        await refuse('HEAD|ORIG_HEAD|refs/heads/main');
+        await repo.writeFile('a.txt', 'mine\n');
+        const blocked = await stash({ mode: 'pop', restoreIndex: true });
+        expect(errorOf(blocked).data?.reason).toBe('local_changes_conflict');
+        expect(await read('a.txt')).toBe('mine\n');
+        expect(entries()).toHaveLength(1);
+
+        await allow();
+        await repo.commitFile('a.txt', 'mine\n', 'feat: mine');
+        await refuse('HEAD|ORIG_HEAD|refs/heads/main');
+        expect(successOf(await stash({ mode: 'pop' }))).toMatchObject({
+          conflicts: [{ path: 'a.txt' }],
+        });
+        expect(errorOf(await stash({ mode: 'push', paths: ['nope'] })).data?.reason).toBe(
+          'pathspec_no_match',
+        );
+      });
+    });
+
+    describe('git_remote', () => {
+      const config = (pattern: string): string[] =>
+        repo.git(['config', '--local', '--get-regexp', pattern]).split('\n').filter(Boolean);
+      const trackingRefs = (): string[] =>
+        repo
+          .git(['for-each-ref', '--format=%(refname)', 'refs/remotes'])
+          .split('\n')
+          .filter(Boolean);
+      const remote = (args: Record<string, unknown>) => call(gitRemoteTool, args);
+
+      /** `origin` with two tracking branches and a default branch, which `main` pulls from and pushes to. */
+      beforeEach(async () => {
+        const bare = await createTempGitRepo({ bare: true });
+        cleanups.push(bare.cleanup);
+        repo.git(['remote', 'add', 'origin', bare.dir]);
+        repo.git(['push', '-q', '-u', 'origin', 'main', 'side']);
+        repo.git(['remote', 'set-head', 'origin', 'main']);
+        repo.git(['config', 'remote.pushDefault', 'origin']);
+        repo.git(['config', 'branch.main.pushRemote', 'origin']);
+      });
+
+      const assertRenamed = (): void => {
+        expect(repo.git(['remote']).trim()).toBe('up');
+        expect(config('fetch')).toEqual(['remote.up.fetch +refs/heads/*:refs/remotes/up/*']);
+        expect(config('^branch\\..*remote$')).toEqual([
+          'branch.main.remote up',
+          'branch.main.pushremote up',
+          'branch.side.remote up',
+        ]);
+        expect(config('pushdefault')).toEqual(['remote.pushdefault up']);
+        expect(trackingRefs()).toEqual(
+          expect.arrayContaining(['refs/remotes/up/main', 'refs/remotes/up/side']),
+        );
+        expect(trackingRefs().join()).not.toContain('refs/remotes/origin/');
+      };
+
+      it.each([
+        '*',
+        'refs/remotes/origin/HEAD',
+        'refs/remotes/origin/main',
+        'refs/remotes/up/HEAD',
+      ])(
+        'rename says what still has the old name when %s is refused, and starts over',
+        async (ref) => {
+          await refuse(ref);
+          const result = await remote({ mode: 'rename', name: 'origin', newName: 'up' });
+          const data = expectHookRejected(result, REFUSED);
+          const { message } = errorOf(result);
+          expect(message).toContain('The remote is now named "up"');
+          const left = trackingRefs().filter((name) => name.startsWith('refs/remotes/origin/'));
+          if (left.length > 0) expect(message).toContain(`${left.length} `);
+          expect(message?.includes('refs/remotes/origin/*')).toBe(
+            config('fetch').join().includes('refs/remotes/origin/'),
+          );
+          expect(message?.includes('"main", "side"')).toBe(
+            config('^branch\\..*\\.remote$').join().includes('origin'),
+          );
+          expect(message).toContain('remote.pushDefault');
+
+          await allow();
+          expect(data.recovery?.hint).toContain("name: 'up', newName: 'origin'");
+          successOf(await remote({ mode: 'rename', name: 'up', newName: 'origin' }));
+          expect(config('fetch')).toEqual([
+            'remote.origin.fetch +refs/heads/*:refs/remotes/origin/*',
+          ]);
+          successOf(await remote({ mode: 'rename', name: 'origin', newName: 'up' }));
+          assertRenamed();
+        },
+      );
+
+      it.each(['*', 'refs/remotes/origin/side'])(
+        'remove names the branch settings that are gone when %s is refused, and finishes once allowed',
+        async (ref) => {
+          await refuse(ref);
+          const result = await remote({ mode: 'remove', name: 'origin' });
+          expectHookRejected(result, REFUSED);
+          const { message } = errorOf(result);
+          expect(message).toContain('Remote "origin" is still configured');
+          expect(message).toContain(`${trackingRefs().length} tracking refs`);
+          for (const gone of [
+            'branch.main.remote=origin',
+            'branch.main.merge=refs/heads/main',
+            'branch.main.pushremote=origin',
+            'branch.side.merge=refs/heads/side',
+          ]) {
+            expect(message).toContain(gone);
+          }
+          expect(repo.git(['remote']).trim()).toBe('origin');
+
+          await allow();
+          expect(successOf(await remote({ mode: 'remove', name: 'origin' }))).toMatchObject({
+            removed: { name: 'origin' },
+          });
+          expect(repo.git(['remote']).trim()).toBe('');
+          expect(trackingRefs()).toEqual([]);
+        },
+      );
+
+      it('remove claims no lost setting when no branch used the remote', async () => {
+        repo.git(['remote', 'add', 'o2', scratch]);
+        repo.git(['update-ref', 'refs/remotes/o2/main', 'main']);
+        await refuse('refs/remotes/o2/*');
+        const result = await remote({ mode: 'remove', name: 'o2' });
+        expectHookRejected(result, REFUSED);
+        expect(errorOf(result).message).not.toContain('branch.');
+        expect(errorOf(result).message).toContain('1 tracking ref ');
+      });
+
+      it('add and set-url update no ref, so no hook stops them', async () => {
+        await refuse('*');
+        successOf(await remote({ mode: 'add', name: 'o2', url: scratch }));
+        successOf(await remote({ mode: 'set-url', name: 'o2', url: repo.dir }));
+        expect(repo.git(['remote', 'get-url', 'o2']).trim()).toBe(repo.dir);
+      });
+    });
+
+    it.each([
+      ['ff-only', 'hook_rejected'],
+      ['rebase', 'capture_failed'],
+      ['rebase', 'hook_rejected'],
+    ])(
+      'git_pull with %s says what it fetched when the pin that follows ends in %s',
+      async (strategy, reason) => {
+        const bare = await createTempGitRepo({ bare: true });
+        cleanups.push(bare.cleanup);
+        repo.git(['remote', 'add', 'origin', bare.dir]);
+        const main = repo.git(['rev-parse', 'main']).trim();
+        const incoming = await repo.commitFile('ignored.txt', 'theirs\n', 'feat: theirs');
+        repo.git(['push', '-q', bare.dir, 'main']);
+        repo.git(['reset', '-q', '--hard', main]);
+        await repo.writeFile('.git/info/exclude', 'ignored.txt\n');
+        if (strategy === 'rebase') await repo.commitFile('b.txt', 'b\n', 'feat: b');
+        else await repo.writeFile('ignored.txt', 'mine\n');
+        const head = repo.git(['rev-parse', 'HEAD']).trim();
+        const args = { remote: 'origin', branch: 'main', strategy };
+
+        if (reason === 'hook_rejected') await refuse('refs/git-mcp-server/*');
+        else blockPins();
+        const result = await call(gitPullTool, args);
+        const { data, message } = errorOf(result);
+        expect(data?.reason).toBe(reason);
+        expect(message).toContain(`"origin/main" was fetched and is at ${incoming}`);
+        expect(textOf(result)).not.toContain('othing was changed');
+        expect(data?.recovery?.hint).toContain('call git_pull again with the same input');
+        expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(head);
+        if (reason === 'hook_rejected') await allow();
+        else unblockPins();
+        expect(successOf(await call(gitPullTool, args))).toMatchObject({
+          result: strategy === 'rebase' ? 'rebased' : 'fast-forward',
+          recovery: [{ kind: strategy === 'rebase' ? 'tip' : 'files' }],
+        });
+      },
+    );
 
     it('git_worktree and git_clone leave nothing half made', async () => {
       const worktreePath = path.join(scratch, 'wt');

@@ -2,11 +2,13 @@
  * @fileoverview Argument-injection security tests across all three defense
  * layers: Zod input schemas, `GitRunner` per-subcommand flag allow-list
  * (`validateGitArgs`), and real-git option delimiter behavior on `git_add`,
- * `git_restore`, `git_clean`, and `git_blame`.
+ * `git_restore`, `git_clean`, `git_blame`, `git_reset`, and `git_remote`.
  * @module tests/services/argument-injection.test
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
@@ -21,6 +23,7 @@ import { gitLogTool } from '@/mcp-server/tools/definitions/git-log.tool.js';
 import { gitMergeTool } from '@/mcp-server/tools/definitions/git-merge.tool.js';
 import { gitRebaseTool } from '@/mcp-server/tools/definitions/git-rebase.tool.js';
 import { gitRemoteTool } from '@/mcp-server/tools/definitions/git-remote.tool.js';
+import { gitResetTool } from '@/mcp-server/tools/definitions/git-reset.tool.js';
 import { gitRestoreTool } from '@/mcp-server/tools/definitions/git-restore.tool.js';
 import { gitStashTool } from '@/mcp-server/tools/definitions/git-stash.tool.js';
 import { gitUrlSchema } from '@/mcp-server/tools/schemas/git-url-schema.js';
@@ -287,6 +290,89 @@ describe('Argument safety and option delimiter handling', () => {
   });
 
   describe('Layer 3: real-git option delimiter behavior', () => {
+    /**
+     * Puts a `git` first on `PATH` that refuses `--end-of-options` where older releases do:
+     * `reset` before 2.43.1, and `remote remove` and `remote rename` in 2.34.
+     */
+    async function useOlderGit(): Promise<void> {
+      const realGit = execFileSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+      const dir = await fs.mkdtemp(path.join(await fs.realpath(os.tmpdir()), 'older-git-'));
+      cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
+      await fs.writeFile(
+        path.join(dir, 'git'),
+        `#!/bin/sh
+case " $* " in
+  *" reset "*" --end-of-options "*)
+    echo "fatal: option '--end-of-options' must come before non-option arguments" >&2
+    exit 128 ;;
+  *" remote remove --end-of-options "* | *" remote rename --end-of-options "*)
+    echo "usage: git remote remove <name>" >&2
+    exit 129 ;;
+esac
+exec "${realGit}" "$@"
+`,
+        { mode: 0o755 },
+      );
+      vi.stubEnv('PATH', `${dir}${path.delimiter}${process.env.PATH}`);
+    }
+
+    it.each(['soft', 'mixed', 'hard', 'merge', 'keep'] as const)(
+      'git_reset %s moves to a commit on a git whose reset takes no --end-of-options',
+      async (mode) => {
+        const repo = await makeRepo();
+        const first = await repo.commitFile('a.txt', '1\n', 'feat: one');
+        await repo.commitFile('a.txt', '2\n', 'feat: two');
+        await useOlderGit();
+
+        const res = await runToolContract(gitResetTool, { path: repo.dir, mode, target: 'HEAD~1' });
+        expect(res.structuredContent).toMatchObject({ head: first });
+        expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(first);
+      },
+    );
+
+    it('a capture taken in the middle of a conflict keeps the resolutions on that git', async () => {
+      const repo = await makeRepo();
+      await repo.commitFile('a.txt', 'base\n', 'feat: base');
+      repo.git(['checkout', '-qb', 'side']);
+      await repo.commitFile('a.txt', 'side\n', 'feat: side');
+      repo.git(['checkout', '-q', 'main']);
+      await repo.commitFile('a.txt', 'main\n', 'feat: main');
+      await useOlderGit();
+
+      await runToolContract(gitMergeTool, { path: repo.dir, mode: 'start', ref: 'side' });
+      await repo.writeFile('a.txt', 'half resolved\n');
+      const res = await runToolContract(gitMergeTool, { path: repo.dir, mode: 'abort' });
+      expect(res.structuredContent).toMatchObject({ result: 'aborted' });
+      const [pin] = repo
+        .git(['for-each-ref', '--format=%(refname)', 'refs/git-mcp-server/recovery/'])
+        .trim()
+        .split('\n');
+      expect(repo.git(['show', `${pin}:a.txt`])).toBe('half resolved\n');
+    });
+
+    it('git_remote renames and removes a remote on a git that takes only names there', async () => {
+      const repo = await makeRepo();
+      repo.git(['remote', 'add', 'origin', 'https://example.com/r.git']);
+      await useOlderGit();
+
+      const renamed = await runToolContract(gitRemoteTool, {
+        path: repo.dir,
+        mode: 'rename',
+        name: 'origin',
+        newName: 'upstream',
+      });
+      expect(renamed.isError, JSON.stringify(renamed.content)).not.toBe(true);
+      expect(repo.git(['remote']).trim()).toBe('upstream');
+
+      const removed = await runToolContract(gitRemoteTool, {
+        path: repo.dir,
+        mode: 'remove',
+        name: 'upstream',
+      });
+      expect(removed.isError, JSON.stringify(removed.content)).not.toBe(true);
+      expect(repo.git(['remote'])).toBe('');
+    });
+
     it('git_add, git_restore, and git_clean handle real files including ./-weird.txt without --end-of-options breaking "--"', async () => {
       const repo = await makeRepo();
       const resolved = toResolvedRepo(repo);

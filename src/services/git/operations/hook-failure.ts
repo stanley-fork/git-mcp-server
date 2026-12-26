@@ -8,6 +8,7 @@
 import { type McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { redactCredentials } from '../git-runner.js';
 import type { FailedHook, GitRunResult, RecoveryEntry } from '../types.js';
+import { describeCaptures } from './listed-captures.js';
 
 /** The hook that failed `res`, or `undefined` when none did. */
 export function failedHookOf(res: GitRunResult): FailedHook | undefined {
@@ -66,10 +67,7 @@ export function hookRejectedError(
 ): McpError {
   const hookOutput = hookOutputOf(res, hook);
   const captures = failure.captures ?? [];
-  const captured =
-    captures.length > 0
-      ? ` Captured before it ran: ${captures.map((entry) => `${entry.kind} ${entry.hash}`).join(', ')}.`
-      : '';
+  const captured = describeCaptures('Captured before it ran', captures);
   return validationError(
     `git ${failure.command} was rejected by the ${hook.name} hook, which ${describeExit(hook)}. ${failure.state}${captured} git and the hook printed: ${hookOutput || '(nothing)'}`,
     {

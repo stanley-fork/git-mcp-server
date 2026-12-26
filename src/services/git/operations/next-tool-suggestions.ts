@@ -22,6 +22,27 @@ export function toSuggestedPath(filePath: string): string {
   return filePath.startsWith('-') || filePath.startsWith(':') ? `./${filePath}` : filePath;
 }
 
+/** Suggests inspecting the conflicted files, then staging them once resolved. */
+export function buildResolveSuggestions(
+  conflicts: readonly ConflictEntry[],
+  repoPath: string | undefined,
+): NextToolSuggestion[] {
+  const pathArg = repoPath !== undefined ? { path: repoPath } : {};
+  const paths = conflicts.map((c) => toSuggestedPath(c.path));
+  return [
+    {
+      toolName: 'git_diff',
+      reason: 'Inspect conflict markers in the conflicted files.',
+      args: { ...pathArg, paths },
+    },
+    {
+      toolName: 'git_add',
+      reason: 'Stage the conflicted files once markers are resolved.',
+      args: { ...pathArg, paths },
+    },
+  ];
+}
+
 /** Maps an active sequencer kind to its owning tool name. */
 function sequencerOwnerTool(kind: InProgressOperationKind): string {
   switch (kind) {
@@ -51,21 +72,7 @@ export function buildSequencerSuggestions(
   }
 
   const pathArg = repoPath !== undefined ? { path: repoPath } : {};
-  const conflictedPaths = conflicts.map((c) => toSuggestedPath(c.path));
-  const suggestions: NextToolSuggestion[] = [];
-
-  if (conflictedPaths.length > 0) {
-    suggestions.push({
-      toolName: 'git_diff',
-      reason: 'Inspect conflict markers in the conflicted files.',
-      args: { ...pathArg, paths: conflictedPaths },
-    });
-    suggestions.push({
-      toolName: 'git_add',
-      reason: 'Stage the conflicted files once markers are resolved.',
-      args: { ...pathArg, paths: conflictedPaths },
-    });
-  }
+  const suggestions = conflicts.length > 0 ? buildResolveSuggestions(conflicts, repoPath) : [];
 
   if (owner === 'stash') {
     suggestions.push({

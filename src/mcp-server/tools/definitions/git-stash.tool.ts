@@ -119,7 +119,9 @@ export const gitStashTool = tool('git_stash', {
     notice: z
       .string()
       .optional()
-      .describe('Operational notice (for example stash kept on conflict).'),
+      .describe(
+        'Operational notice: the stash was kept on conflict, a hook failed after the operation was complete, or uncommitted changes a merge had set aside (`merge.autoStash`) are now in the stash too.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -201,7 +203,7 @@ export const gitStashTool = tool('git_stash', {
     {
       reason: 'nested_repository',
       code: JsonRpcErrorCode.Conflict,
-      when: 'push, pop, or apply would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      when: 'push, pop, or apply would delete or overwrite files in a nested repository or a submodule checkout (data.paths), which a recovery capture cannot hold.',
       recovery:
         'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
@@ -209,9 +211,17 @@ export const gitStashTool = tool('git_stash', {
     {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
-      when: 'Capturing stash commits or at-risk paths failed before mutating.',
+      when: 'Capturing at-risk paths or a stash entry failed before anything changed or, for pop, once the stash was applied; the message says which.',
       recovery:
-        "Nothing was changed. Check free disk space and write access to the repository's git directory, then retry.",
+        "Check free disk space and write access to the repository's git directory, then retry, or after an applied pop call git_stash { mode: 'drop' } for its entry.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A hook (data.hook, its output in data.hookOutput) stopped the operation, or refused the recovery ref it pins; the message says what was changed. After a partly applied stash, data.changed and data.added list the tracked and new files it wrote.',
+      recovery:
+        "Fix what data.hookOutput reports, then call git_stash again with the same input. Take a partly applied stash back first: git_clean the paths in data.added, and git_restore { target: 'worktree' } those in data.changed.",
       thrownBy: 'service',
     },
     {

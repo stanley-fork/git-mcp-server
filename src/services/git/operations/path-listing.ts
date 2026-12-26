@@ -3,13 +3,15 @@
  * sequencer, and remote operations to find the paths an operation will touch
  * before recovery capture: paths that differ between two commits or between
  * the index or working tree and a tree-ish, paths a list of commits changes,
- * and every path in a tree-ish.
+ * and every path in a tree-ish. Each is streamed and holds a path once, so its
+ * size is not bound by `GIT_MAX_BUFFER_SIZE_MB`.
  * @module services/git/operations/path-listing
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import type { GitRunner } from '../git-runner.js';
-import { parseNameStatusZ, stripLeadingNewlines } from '../parsers/diff.js';
+import { readNulRecords } from '../nul-records.js';
+import { nameStatusReader } from '../parsers/diff.js';
 
 /** Commit SHAs per `git show` call, keeping argv well under Windows' 32 KiB limit. */
 export const SHOW_BATCH_SIZE = 200;
@@ -41,10 +43,24 @@ export async function listDiffPaths(
     if (sides.treeish !== undefined) args.push('--end-of-options', sides.treeish);
     if (sides.paths !== undefined) args.push('--', ...sides.paths);
   }
-  const res = await runner.exec(args, { cwd: root }, ctx);
-  return parseNameStatusZ(res.stdout).flatMap((entry) =>
-    entry.from !== undefined ? [entry.from, entry.path] : [entry.path],
-  );
+  const paths = new Set<string>();
+  await readNameStatusPaths(root, args, paths, runner, ctx);
+  return [...paths];
+}
+
+/** Runs a `--name-status -z` command and adds each path it lists, and what it was renamed from, to `paths`. */
+async function readNameStatusPaths(
+  root: string,
+  args: readonly string[],
+  paths: Set<string>,
+  runner: GitRunner,
+  ctx: Context,
+): Promise<void> {
+  const onToken = nameStatusReader((entry) => {
+    if (entry.from !== undefined) paths.add(entry.from);
+    paths.add(entry.path);
+  });
+  await readNulRecords(args, onToken, { cwd: root }, runner, ctx);
 }
 
 /**
@@ -60,22 +76,9 @@ export async function listCommitPaths(
 ): Promise<string[]> {
   const paths = new Set<string>();
   for (let i = 0; i < commits.length; i += SHOW_BATCH_SIZE) {
-    const res = await runner.exec(
-      [
-        'show',
-        '--name-status',
-        '-z',
-        '--format=',
-        '--end-of-options',
-        ...commits.slice(i, i + SHOW_BATCH_SIZE),
-      ],
-      { cwd: root },
-      ctx,
-    );
-    for (const entry of parseNameStatusZ(stripLeadingNewlines(res.stdout))) {
-      paths.add(entry.path);
-      if (entry.from !== undefined) paths.add(entry.from);
-    }
+    const batch = commits.slice(i, i + SHOW_BATCH_SIZE);
+    const args = ['show', '--name-status', '-z', '--format=', '--end-of-options', ...batch];
+    await readNameStatusPaths(root, args, paths, runner, ctx);
   }
   return [...paths];
 }
@@ -110,19 +113,14 @@ export async function listTreePaths(
   runner: GitRunner,
   ctx: Context,
 ): Promise<string[]> {
-  const res = await runner.exec(
+  const paths: string[] = [];
+  await readNulRecords(
     ['ls-tree', '-r', '-z', '--full-tree', '--end-of-options', treeRef],
+    // `<mode> <type> <object>\t<path>`
+    (record) => paths.push(record.slice(record.indexOf('\t') + 1)),
     { cwd: root },
+    runner,
     ctx,
   );
-  const paths: string[] = [];
-  for (const token of res.stdout.split('\0')) {
-    if (token.length === 0) continue;
-    const tabIdx = token.indexOf('\t');
-    if (tabIdx !== -1) {
-      const filePath = token.slice(tabIdx + 1);
-      if (filePath.length > 0) paths.push(filePath);
-    }
-  }
   return paths;
 }

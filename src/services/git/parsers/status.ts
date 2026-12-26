@@ -120,17 +120,26 @@ export function parseStatusPorcelainV2(
       }
       if (filePath.length === 0) continue;
       const [x = '', y = ''] = fields[1] ?? '';
+      const isSubmodule = fields[2]?.startsWith('S') === true;
       const stagedChange = CHANGE_CHAR_MAP.get(x);
       if (stagedChange) {
         staged.push({
           path: filePath,
           change: stagedChange,
           ...(origPath !== undefined && origPath.length > 0 ? { from: origPath } : {}),
+          // A type change is one between a submodule and a file.
+          ...(isSubmodule && x !== 'T' ? { submodule: true } : {}),
         });
       }
       const unstagedChange = CHANGE_CHAR_MAP.get(y);
       if (unstagedChange) {
-        unstaged.push({ path: filePath, change: unstagedChange });
+        // A submodule that is itself gone, or replaced by a file, is a change to this repository.
+        const isInside = y === 'M' && isSubmodule;
+        unstaged.push({
+          path: filePath,
+          change: unstagedChange,
+          ...(isInside ? { submodule: true } : {}),
+        });
       }
       continue;
     }

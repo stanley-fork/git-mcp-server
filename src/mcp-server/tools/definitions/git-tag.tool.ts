@@ -201,7 +201,7 @@ export const gitTagTool = tool('git_tag', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A reference-transaction hook refused the tag update (its output is in data.hookOutput). The message says where the tag points now.',
+      when: 'A reference-transaction hook refused the tag update (its output is in data.hookOutput). The message says where the tag points now. Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery: 'Fix what data.hookOutput reports, then call git_tag again with the same input.',
       thrownBy: 'service',
     },

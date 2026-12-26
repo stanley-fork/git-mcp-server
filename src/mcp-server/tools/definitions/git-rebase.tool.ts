@@ -16,6 +16,7 @@ import { renderConflicts } from '../format/repository-state.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
 import {
   nonNegativeIntSchema,
@@ -108,7 +109,9 @@ export const gitRebaseTool = tool('git_rebase', {
     conflicts: z
       .array(ConflictEntrySchema)
       .optional()
-      .describe('Conflicted files requiring resolution before continuing.'),
+      .describe(
+        'Conflicted files requiring resolution before continuing, or left by putting back changes git had set aside once the rebase finished (`notice` says so).',
+      ),
     signed: z
       .boolean()
       .optional()
@@ -121,7 +124,7 @@ export const gitRebaseTool = tool('git_rebase', {
       .array(RecoveryEntrySchema)
       .optional()
       .describe(
-        'Pinned recovery references (pre-rebase tip, at-risk files, or conflict resolutions discarded by abort or skip).',
+        'Pinned recovery references: the pre-rebase tip, untracked and ignored files that a start, continue, or skip overwrites, or the work an abort or skip discards.',
       ),
     nextToolSuggestions: nextToolSuggestionsSchema.describe(
       'Pre-filled follow-up tool calls when stopped on conflicts or an empty commit.',
@@ -129,9 +132,16 @@ export const gitRebaseTool = tool('git_rebase', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Says where uncommitted changes are that git set aside as the rebase began (`--autostash`) and has not put back.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -201,7 +211,7 @@ export const gitRebaseTool = tool('git_rebase', {
     {
       reason: 'nested_repository',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Starting, skipping, or aborting would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold; a refused skip or abort leaves the rebase in progress.',
+      when: 'Starting, continuing, skipping, or aborting would delete or overwrite files in a nested repository or a submodule checkout (data.paths), which a recovery capture cannot hold; a refused continue, skip, or abort leaves the rebase where it stopped.',
       recovery:
         'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
@@ -209,7 +219,7 @@ export const gitRebaseTool = tool('git_rebase', {
     {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
-      when: 'Capturing the pre-rebase tip, or the work an abort or skip discards, failed before mutating.',
+      when: 'Capturing the pre-rebase tip, files the rebase or its remaining commits would overwrite, or the work an abort or skip discards, failed before mutating.',
       recovery:
         "Nothing was changed. Check free disk space and write access to the repository's git directory, then retry.",
       thrownBy: 'service',
@@ -246,7 +256,7 @@ export const gitRebaseTool = tool('git_rebase', {
     {
       reason: 'local_changes_conflict',
       code: JsonRpcErrorCode.Conflict,
-      when: 'The working tree or index has uncommitted changes when starting a rebase.',
+      when: 'The working tree or index has uncommitted changes when starting a rebase. Changes inside a submodule do not count, unless the submodule itself is staged.',
       recovery:
         "Commit or stash the changes (git_commit or git_stash { mode: 'push' }), then rebase again.",
       thrownBy: 'service',
@@ -299,7 +309,7 @@ export const gitRebaseTool = tool('git_rebase', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A git hook stopped the rebase (data.hook, with its output in data.hookOutput): pre-rebase before anything changed, or another hook part way. Or a reference-transaction hook refused to abort. The message says whether the rebase is still in progress.',
+      when: 'A git hook stopped the rebase (data.hook, with its output in data.hookOutput): pre-rebase before anything changed, or another hook part way. Or a reference-transaction hook refused to abort. The message says whether the rebase is still in progress. Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery:
         "Fix what data.hookOutput reports. When git_status shows the rebase in progress, call git_rebase { mode: 'abort' } first, then start it again.",
       thrownBy: 'service',
@@ -308,7 +318,7 @@ export const gitRebaseTool = tool('git_rebase', {
   async handler(input, ctx) {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
-    return rebaseOperation(
+    const { notice, ...result } = await rebaseOperation(
       repo,
       {
         mode: input.mode,
@@ -329,6 +339,8 @@ export const gitRebaseTool = tool('git_rebase', {
       },
       ctx,
     );
+    if (notice !== undefined) ctx.enrich.notice(notice);
+    return result;
   },
   format(result) {
     const lines: string[] = [

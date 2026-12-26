@@ -18,6 +18,7 @@ import {
   findRepositoriesOverTrackedFiles,
   nestedRepositoryError,
 } from '../../nested-repositories.js';
+import { readNulRecords } from '../../nul-records.js';
 import { pathExists } from '../../path-exists.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
 import type { FailedHook, GitRunResult, RecoveryEntry, WorktreeRef } from '../../types.js';
@@ -27,6 +28,7 @@ import {
   resolveRepository,
 } from '../../working-directory.js';
 import { failedHookOf, hookFailedAfterNotice, hookRejectedError } from '../hook-failure.js';
+import { listCaptures, withCapturesListed } from '../listed-captures.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { getHeadSha, readCurrentBranch, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
@@ -294,22 +296,23 @@ async function removeWorktree(
       ctx,
     );
 
-    const [status, untrackedRes] = await Promise.all([
+    const untrackedPaths: string[] = [];
+    const [status] = await Promise.all([
       getRepositoryStatus({ root: target.path, gitDir, bare: false, source: 'argument' }, ctx, {
         includeUntracked: false,
       }),
-      runner.exec(
+      readNulRecords(
         ['ls-files', '-o', '--exclude-standard', '-z'],
-        { cwd: target.path, isWrite: false },
+        (untracked) => {
+          // Git lists an untracked nested repository as one entry ending in a slash.
+          if (untracked.endsWith('/')) nestedRepositories.push(untracked.slice(0, -1));
+          else untrackedPaths.push(untracked);
+        },
+        { cwd: target.path },
+        runner,
         ctx,
       ),
     ]);
-
-    const untrackedPaths = untrackedRes.stdout.split('\0').filter((p) => p.length > 0);
-    // Git lists an untracked nested repository as one entry ending in a slash.
-    for (const untracked of untrackedPaths) {
-      if (untracked.endsWith('/')) nestedRepositories.push(untracked.slice(0, -1));
-    }
     if (nestedRepositories.length > 0) {
       throw nestedRepositoryError('git_worktree', nestedRepositories.sort());
     }
@@ -340,16 +343,20 @@ async function removeWorktree(
     force: Boolean(input.force),
   });
 
-  const res = await runner.exec(
-    removeArgs,
-    {
-      cwd: root,
-      isWrite: true,
-      allowNonZeroExit: [1, 128],
-      // git runs `git status` here, and refuses a plain remove over the untracked files it lists.
-      configOverrides: { 'status.showUntrackedFiles': 'normal' },
-    },
-    ctx,
+  const captures = capture ? [capture] : [];
+  const res = await withCapturesListed(
+    runner.exec(
+      removeArgs,
+      {
+        cwd: root,
+        isWrite: true,
+        allowNonZeroExit: [1, 128],
+        // git runs `git status` here, and refuses a plain remove over the untracked files it lists.
+        configOverrides: { 'status.showUntrackedFiles': 'normal' },
+      },
+      ctx,
+    ),
+    captures,
   );
 
   if (res.exitCode !== 0) {
@@ -373,7 +380,11 @@ async function removeWorktree(
         path: target.path,
       });
     }
-    throw classifyGitStderr(res.stderr, { command: 'worktree', exitCode: res.exitCode });
+    // git deletes the files one by one, so a directory it cannot empty is already partly gone.
+    throw listCaptures(
+      classifyGitStderr(res.stderr, { command: 'worktree', exitCode: res.exitCode }),
+      captures,
+    );
   }
 
   return { mode: 'remove', removed: target.path, ...(capture ? { recovery: [capture] } : {}) };

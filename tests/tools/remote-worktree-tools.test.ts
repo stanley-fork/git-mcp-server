@@ -8,6 +8,7 @@
  * @module tests/tools/remote-worktree-tools.test
  */
 
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -1907,6 +1908,53 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
       expect(res.isError).not.toBe(true);
       expect(getStructured(res)).toMatchObject({ mode: 'add', worktree: { path: wt, head: null } });
       expect(getText(res.content)).toContain('**HEAD:** (unborn)');
+    });
+
+    describe('with listings larger than the output buffer', () => {
+      beforeEach(() => {
+        vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
+        resetServerConfig();
+      });
+
+      const remove = (worktreePath: string, force: boolean) =>
+        runToolContract(gitWorktreeTool, { path: repo.dir, mode: 'remove', worktreePath, force });
+
+      it('removes a clean worktree whose tracked paths pass it', async () => {
+        const git = (cwd: string, args: string[], input: string) =>
+          execFileSync('git', args, { cwd, input, stdio: ['pipe', 'pipe', 'pipe'] });
+        const long = Array.from({ length: 2 }, () => 'd'.repeat(200)).join('/');
+        const paths = Array.from({ length: 2800 }, (_, i) => `${long}/f${i}`);
+        const blob = repo.git(['rev-parse', 'HEAD:README.md']).trim();
+        const files = paths.map((p) => `M 100644 ${blob} ${p}\n`).join('');
+        git(
+          repo.dir,
+          ['fast-import', '--quiet'],
+          `commit refs/heads/big\ncommitter T <t@example.com> 0 +0000\ndata 0\n${files}\n`,
+        );
+        const linked = path.join((await track(createTempDir())).dir, 'linked');
+        // Tracked but marked skip-worktree, so the worktree is clean without the files on disk.
+        repo.git(['worktree', 'add', '-q', '--no-checkout', linked, 'big']);
+        git(linked, ['read-tree', 'HEAD'], '');
+        git(linked, ['update-index', '--skip-worktree', '-z', '--stdin'], `${paths.join('\0')}\0`);
+
+        const res = await remove(linked, false);
+        expect(res.isError, getText(res.content)).not.toBe(true);
+        expect(getStructured(res).removed).toBe(linked);
+      });
+
+      it('finds a nested repository among untracked files whose paths pass it', async () => {
+        const linked = path.join((await track(createTempDir())).dir, 'linked');
+        repo.git(['worktree', 'add', '-q', '-b', 'linked', linked]);
+        const long = path.join(linked, ...Array.from({ length: 4 }, () => 'u'.repeat(200)));
+        await fs.mkdir(long, { recursive: true });
+        await Promise.all(
+          Array.from({ length: 1400 }, (_, i) => fs.writeFile(path.join(long, `${i}`), '')),
+        );
+        repo.git(['init', '-q', path.join(linked, 'nested')]);
+
+        const err = expectErrorReason(await remove(linked, true), 'nested_repository');
+        expect(err.data?.paths).toEqual(['nested']);
+      });
     });
 
     it('refuses to remove without force or move a worktree with a checked-out submodule, and removes it with force', async () => {

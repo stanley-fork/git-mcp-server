@@ -16,6 +16,7 @@ import { renderListSection } from '@/mcp-server/tools/format/sections.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '@/mcp-server/tools/schemas/enrichment.js';
 import {
   nonNegativeIntSchema,
@@ -79,7 +80,9 @@ export const gitPullTool = tool('git_pull', {
     conflicts: z
       .array(ConflictEntrySchema)
       .optional()
-      .describe('Conflicted files when result is "conflicts".'),
+      .describe(
+        'Conflicted files when result is "conflicts", or when putting back changes git had set aside left some (`notice` says so).',
+      ),
     signed: z
       .boolean()
       .optional()
@@ -104,9 +107,16 @@ export const gitPullTool = tool('git_pull', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Says where uncommitted changes are that git set aside for the pull (`merge.autoStash` or `rebase.autoStash`) and has not put back.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -208,7 +218,7 @@ export const gitPullTool = tool('git_pull', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress. Or a hook (data.hook) stopped the fetch, fast-forward, or rebase; the message says what state it left.',
+      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress. Or a hook (data.hook) stopped the fetch, fast-forward, or rebase; the message says what state it left. Or a reference-transaction hook refused the recovery ref that is pinned after the fetch, and nothing was integrated.',
       recovery:
         "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }.",
       thrownBy: 'service',
@@ -224,7 +234,7 @@ export const gitPullTool = tool('git_pull', {
     {
       reason: 'nested_repository',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Integrating the fetched commits would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      when: 'Integrating the fetched commits would delete or overwrite files in a nested repository or a submodule checkout (data.paths), which a recovery capture cannot hold.',
       recovery:
         'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
@@ -232,9 +242,9 @@ export const gitPullTool = tool('git_pull', {
     {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
-      when: 'Pre-integration recovery capture failed; the pull integration did not run.',
+      when: 'The recovery capture after the fetch failed; the tracking ref was updated, and nothing was integrated.',
       recovery:
-        'Nothing was changed. Check free disk space and write access to the repository git directory, then retry.',
+        'The current branch and files are unchanged. Check free disk space and write access to the repository git directory, then retry.',
       thrownBy: 'service',
     },
     {
@@ -320,8 +330,10 @@ export const gitPullTool = tool('git_pull', {
     },
   ],
 
-  handler(input, ctx) {
-    return pullRemote(input, ctx);
+  async handler(input, ctx) {
+    const { notice, ...result } = await pullRemote(input, ctx);
+    if (notice !== undefined) ctx.enrich.notice(notice);
+    return result;
   },
 
   format: (result) => {

@@ -21,7 +21,6 @@ import {
   withRepoWriteLock,
 } from '../../git-runner.js';
 import { detectInProgressOperation, readGitDirMarker } from '../../parsers/status.js';
-import { captureWorkingTreeAndPaths } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
 import {
   isSigningFailure,
@@ -33,27 +32,36 @@ import type { ConflictEntry, GitRunResult, RecoveryEntry, ResolvedRepo } from '.
 import { readCleanupOverride } from '../commit-message.js';
 import { listCommitsBetween } from '../commit-range.js';
 import { failedHookOf } from '../hook-failure.js';
+import { listCaptures, withCapturesListed } from '../listed-captures.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
-import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
-import { listCommitPaths, listDiffPaths, SHOW_BATCH_SIZE } from '../path-listing.js';
-import { getHeadSha, requireRefSha, resolveRefSha } from '../ref-resolution.js';
+import {
+  buildResolveSuggestions,
+  buildSequencerSuggestions,
+  type NextToolSuggestion,
+} from '../next-tool-suggestions.js';
+import { SHOW_BATCH_SIZE } from '../path-listing.js';
+import { getHeadSha, requireRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import {
+  listRemainingReplayFiles,
+  listReplayFiles,
+  type ReplayKind,
+  readParents,
+} from './incoming-files.js';
 import type { MergeStrategy, MergeStrategyOption } from './merge-operation.js';
 import {
   abortOperationInProgress,
   assertConflictsResolved,
   assertNoOperationInProgress,
   buildEmptyStopSuggestions,
-  buildResolveSuggestions,
   buildStandaloneConflictSuggestions,
   captureBeforeDiscard,
+  captureIncomingFiles,
   isEmptyReplayOutput,
   requireOperationInProgress,
 } from './operation-state.js';
 import { commitFromMergeMessage } from './pending-commit.js';
 import { COMMIT_HOOKS, replayStoppedByHookError } from './stopped-by-hook.js';
-
-type ReplayKind = 'cherry-pick' | 'revert';
 
 export type CommitReplayMode = 'start' | 'continue' | 'skip' | 'abort';
 
@@ -132,66 +140,23 @@ async function resolveReplaySources(
   return sources;
 }
 
-/**
- * Lists the paths replaying `sources` writes, so the start capture can pin
- * untracked and ignored files git would overwrite there. With `mainline`,
- * each commit is diffed against that parent: `git show` prints a merge's
- * combined diff, which leaves out paths only the merged side changed. Throws
- * `mainline_required` when a commit has no parent `mainline`.
- */
-async function listReplayPaths(
+/** Throws `mainline_required` when one of `sources` has no parent `mainline` for its diff to be taken against. */
+async function assertMainlineParents(
   root: string,
   sources: readonly string[],
-  mainline: number | undefined,
+  mainline: number,
   runner: GitRunner,
   ctx: Context,
-): Promise<string[]> {
-  if (mainline === undefined) return await listCommitPaths(root, sources, runner, ctx);
-  const paths = new Set<string>();
-  for (const sha of sources) {
-    const parent = await resolveRefSha(root, `${sha}^${mainline}`, ctx);
-    if (parent === null) {
-      throw validationError(`Commit ${sha} has no parent ${mainline} to use as mainline.`, {
-        reason: 'mainline_required',
-        commit: sha,
-        mainline,
-      });
-    }
-    for (const p of await listDiffPaths(root, { from: parent, to: sha }, runner, ctx)) {
-      paths.add(p);
-    }
+): Promise<void> {
+  const parents = await readParents(root, sources, runner, ctx);
+  const sha = sources.find((source) => parents.get(source)?.[mainline - 1] === undefined);
+  if (sha !== undefined) {
+    throw validationError(`Commit ${sha} has no parent ${mainline} to use as mainline.`, {
+      reason: 'mainline_required',
+      commit: sha,
+      mainline,
+    });
   }
-  return [...paths];
-}
-
-/**
- * Lists the commits a replay writes files from: each picked commit, or the
- * parent a reverted one goes back to (a root commit's files are deleted, so it
- * has none). The `ours` strategy keeps every file as it is.
- */
-async function listReplayTrees(
-  kind: ReplayKind,
-  root: string,
-  sources: readonly string[],
-  { mainline, strategy }: Pick<CommitReplayInput, 'mainline' | 'strategy'>,
-  runner: GitRunner,
-  ctx: Context,
-): Promise<readonly string[]> {
-  if (strategy === 'ours') return [];
-  if (kind === 'cherry-pick') return sources;
-  const parents: string[] = [];
-  for (let i = 0; i < sources.length; i += SHOW_BATCH_SIZE) {
-    const res = await runner.exec(
-      ['show', '-s', '--format=%P', '--end-of-options', ...sources.slice(i, i + SHOW_BATCH_SIZE)],
-      { cwd: root },
-      ctx,
-    );
-    for (const line of res.stdout.split('\n')) {
-      const parent = line.split(' ')[(mainline ?? 1) - 1];
-      if (parent) parents.push(parent);
-    }
-  }
-  return parents;
 }
 
 /**
@@ -211,18 +176,17 @@ async function readPendingSources(
     const marker = await readGitDirMarker(repo.gitDir, markerFile);
     return marker !== null ? [marker] : [];
   }
-  const res = await runner.exec(
-    [
-      'show',
-      '-s',
-      '--format=%H',
-      '--end-of-options',
-      ...todo.split('\n').map((line) => `${line.split(' ')[1]}^{commit}`),
-    ],
-    { cwd: repo.root },
-    ctx,
-  );
-  return res.stdout.split('\n').filter(Boolean);
+  const revs = todo.split('\n').map((line) => `${line.split(' ')[1]}^{commit}`);
+  const sources: string[] = [];
+  for (let i = 0; i < revs.length; i += SHOW_BATCH_SIZE) {
+    const res = await runner.exec(
+      ['show', '-s', '--format=%H', '--end-of-options', ...revs.slice(i, i + SHOW_BATCH_SIZE)],
+      { cwd: repo.root },
+      ctx,
+    );
+    sources.push(...res.stdout.split('\n').filter(Boolean));
+  }
+  return sources;
 }
 
 /**
@@ -365,9 +329,12 @@ async function runCommitReplayOperation(
           const stopped = inProgress
             ? ` The ${kind} stopped at it and is still in progress: abort it with ${toolName} { mode: 'abort' }, then start again with mainline.`
             : '';
-          throw validationError(
-            `Cannot ${kind} a merge commit without specifying mainline parent number.${stopped}`,
-            { reason: 'mainline_required', stderr: redactCredentials(res.stderr.trim()) },
+          throw listCaptures(
+            validationError(
+              `Cannot ${kind} a merge commit without specifying mainline parent number.${stopped}`,
+              { reason: 'mainline_required', stderr: redactCredentials(res.stderr.trim()) },
+            ),
+            extras.recovery,
           );
         }
         if (isEmptyReplayOutput(res.stdout, res.stderr)) {
@@ -380,11 +347,15 @@ async function runCommitReplayOperation(
           };
         }
         // A start that cannot sign has thrown already; a continue or skip gets here.
-        if (isSigningFailure(res)) throw signingFailedError(kind, res.stderr);
-        throw classifyGitStderr(res.stderr || res.stdout, {
-          command: kind,
-          exitCode: res.exitCode,
-        });
+        throw listCaptures(
+          isSigningFailure(res)
+            ? signingFailedError(kind, res.stderr)
+            : classifyGitStderr(res.stderr || res.stdout, {
+                command: kind,
+                exitCode: res.exitCode,
+              }),
+          extras.recovery,
+        );
       }
 
       return {
@@ -416,27 +387,35 @@ async function runCommitReplayOperation(
     if (mode === 'continue' || mode === 'skip') {
       await requireOperationInProgress(repo.gitDir, kind, mode);
       const pending = await readPendingSources(repo, markerFile, runner, ctx);
-      const runStep = (flag: '--continue' | '--skip') =>
-        runner.exec(
-          [kind, flag],
-          {
-            cwd: repo.root,
-            isWrite: true,
-            allowNonZeroExit: [1, 128],
-            blockingHooks: COMMIT_HOOKS,
-            configOverrides: unsignedStepConfig(),
-          },
-          ctx,
+      // The files of the stopped commit are on disk already, so only the commits after it write any.
+      const next = await listRemainingReplayFiles(kind, repo, pending.slice(1), runner, ctx);
+      const runStep = (flag: '--continue' | '--skip', captures: RecoveryEntry[] | undefined) =>
+        withCapturesListed(
+          runner.exec(
+            [kind, flag],
+            {
+              cwd: repo.root,
+              isWrite: true,
+              allowNonZeroExit: [1, 128],
+              blockingHooks: COMMIT_HOOKS,
+              configOverrides: unsignedStepConfig(),
+            },
+            ctx,
+          ),
+          captures,
         );
 
       if (mode === 'continue') {
         const { staged } = await assertConflictsResolved(repo, kind, ctx);
+        const captured = await captureIncomingFiles(repo, toolName, 'continue', next, runner, ctx);
         if ((await readGitDirMarker(repo.gitDir, markerFile)) === null) {
           // The stopped commit was already committed (git_commit clears the marker), so git moves on to the ones after it.
-          return await report(await runStep('--continue'), pending.slice(1), 'continued');
+          const res = await runStep('--continue', captured.recovery);
+          return await report(res, pending.slice(1), 'continued', captured);
         }
         if (staged.length === 0) {
-          return await report(await runStep('--continue'), pending, 'continued');
+          const res = await runStep('--continue', captured.recovery);
+          return await report(res, pending, 'continued', captured);
         }
         const committed = await commitFromMergeMessage(
           repo,
@@ -453,19 +432,21 @@ async function runCommitReplayOperation(
         const hasMore =
           committed.exitCode === 0 && (await detectInProgressOperation(repo.gitDir))?.kind === kind;
         return await report(
-          hasMore ? await runStep('--continue') : committed,
+          hasMore ? await runStep('--continue', captured.recovery) : committed,
           pending,
           'continued',
+          captured,
         );
       }
 
       const recovery = await captureBeforeDiscard(
         repo,
-        { incomingHead: null, mode: 'skip', previousHead, tool: toolName },
+        { incomingHead: null, mode: 'skip', next, previousHead, tool: toolName },
         runner,
         ctx,
       );
-      return await report(await runStep('--skip'), pending.slice(1), 'skipped', { recovery });
+      const res = await runStep('--skip', recovery);
+      return await report(res, pending.slice(1), 'skipped', { recovery });
     }
 
     // mode === 'start'
@@ -473,17 +454,11 @@ async function runCommitReplayOperation(
     await assertConflictsResolved(repo, kind, ctx, 'start');
     const commits = input.commits ?? [];
     const sources = await resolveReplaySources(kind, repo.root, commits, runner, ctx);
-    const capture = await captureWorkingTreeAndPaths({
-      root: repo.root,
-      gitDir: repo.gitDir,
-      tool: toolName,
-      mode: 'start',
-      includeTracked: false,
-      incomingPaths: await listReplayPaths(repo.root, sources, input.mainline, runner, ctx),
-      incomingTrees: await listReplayTrees(kind, repo.root, sources, input, runner, ctx),
-      runner,
-      ctx,
-    });
+    if (input.mainline !== undefined) {
+      await assertMainlineParents(repo.root, sources, input.mainline, runner, ctx);
+    }
+    const incoming = await listReplayFiles(kind, repo.root, sources, input, runner, ctx);
+    const captured = await captureIncomingFiles(repo, toolName, 'start', incoming, runner, ctx);
     const noCommit = input.noCommit ?? false;
     // A sequence records the cleanup it starts with, so its later continue and skip steps use this one too.
     const configOverrides = await readCleanupOverride(repo.root, ['strip'], runner, ctx);
@@ -508,7 +483,7 @@ async function runCommitReplayOperation(
         const afterAbort = await getRepositoryStatus(repo, ctx);
         if (afterAbort.head !== previousHead || afterAbort.staged.length > 0) {
           await runner.exec(
-            ['reset', '--merge', '--end-of-options', previousHead],
+            ['reset', '--merge', previousHead, '--'],
             { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
             ctx,
           );
@@ -522,46 +497,49 @@ async function runCommitReplayOperation(
       );
     };
 
-    const { result: replayRes, signingWarning } = await runWithSigningFallback({
-      kind: 'commit',
-      phase: 'start',
-      abortPartial: abortPartialReplay,
-      ctx,
-      run: async (signingFlags) => {
-        const args: string[] = [kind];
-        if (kind === 'revert') args.push('--no-edit');
-        if (input.mainline !== undefined) args.push('-m', String(input.mainline));
-        if (noCommit) args.push('--no-commit');
-        if (input.strategy !== undefined) args.push(`--strategy=${input.strategy}`);
-        if (input.strategyOption !== undefined) {
-          args.push(`--strategy-option=${input.strategyOption}`);
-        }
-        if (kind === 'cherry-pick' && input.signoff) args.push('--signoff');
-        if (!noCommit) args.push(...signingFlags);
-        args.push('--end-of-options', ...commits);
+    const { result: replayRes, signingWarning } = await withCapturesListed(
+      runWithSigningFallback({
+        kind: 'commit',
+        phase: 'start',
+        abortPartial: abortPartialReplay,
+        ctx,
+        run: async (signingFlags) => {
+          const args: string[] = [kind];
+          if (kind === 'revert') args.push('--no-edit');
+          if (input.mainline !== undefined) args.push('-m', String(input.mainline));
+          if (noCommit) args.push('--no-commit');
+          if (input.strategy !== undefined) args.push(`--strategy=${input.strategy}`);
+          if (input.strategyOption !== undefined) {
+            args.push(`--strategy-option=${input.strategyOption}`);
+          }
+          if (kind === 'cherry-pick' && input.signoff) args.push('--signoff');
+          if (!noCommit) args.push(...signingFlags);
+          args.push('--end-of-options', ...commits);
 
-        const res = await runner.exec(
-          args,
-          {
-            cwd: repo.root,
-            isWrite: true,
-            allowNonZeroExit: [1, 128],
-            blockingHooks: COMMIT_HOOKS,
-            configOverrides,
-          },
-          ctx,
-        );
+          const res = await runner.exec(
+            args,
+            {
+              cwd: repo.root,
+              isWrite: true,
+              allowNonZeroExit: [1, 128],
+              blockingHooks: COMMIT_HOOKS,
+              configOverrides,
+            },
+            ctx,
+          );
 
-        if (isSigningFailure(res)) {
-          throw signingFailedError(kind, res.stderr);
-        }
+          if (isSigningFailure(res)) {
+            throw signingFailedError(kind, res.stderr);
+          }
 
-        return res;
-      },
-    });
+          return res;
+        },
+      }),
+      captured.recovery,
+    );
 
     return await report(replayRes, sources, 'applied', {
-      ...(capture !== null ? { recovery: [capture] } : {}),
+      ...captured,
       ...(signingWarning !== undefined ? { signingWarning } : {}),
     });
   });

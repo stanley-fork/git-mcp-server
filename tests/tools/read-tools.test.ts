@@ -1865,17 +1865,35 @@ describe('Read tools (real git)', () => {
       expect(badUntilAf.untilResolved).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/);
       expect(getText(badUntil.content)).toContain(String(badUntilAf.untilResolved));
 
-      // Out-of-range uint64 epoch never throws RangeError; resolved field is omitted.
+      /**
+       * An epoch past git's own range never throws RangeError. What git makes of it depends on
+       * its version (now, or 1970), so git says which: a date is reported, and an epoch no date
+       * can hold is left out.
+       */
+      const beforeCall = Math.floor(Date.now() / 1000);
       const overflow = await runToolContract(gitLogTool, {
         path: repo.dir,
         since: '8640000000000',
       });
+      const maxAge = Number(
+        repo.git(['rev-parse', '--since=8640000000000']).trim().replace('--max-age=', ''),
+      );
       expect(overflow.isError).not.toBe(true);
       const overflowAf = getStructured(overflow).appliedFilters as Record<string, unknown>;
       expect(overflowAf.since).toBe('8640000000000');
-      expect(overflowAf.sinceResolved).toBeUndefined();
-      expect(getText(overflow.content)).toContain('since: `8640000000000`');
-      expect(getText(overflow.content)).not.toContain('since: `8640000000000` (resolved:');
+      const text = getText(overflow.content);
+      if (maxAge > 8_639_999_999_999) {
+        expect(overflowAf.sinceResolved).toBeUndefined();
+        expect(text).toContain('since: `8640000000000`');
+        expect(text).not.toContain('since: `8640000000000` (resolved:');
+      } else {
+        const resolved = Date.parse(String(overflowAf.sinceResolved)) / 1000;
+        expect(resolved).toBeGreaterThanOrEqual(Math.min(maxAge, beforeCall));
+        expect(resolved).toBeLessThanOrEqual(maxAge);
+        expect(text).toContain(
+          `since: \`8640000000000\` (resolved: \`${overflowAf.sinceResolved}\`)`,
+        );
+      }
     });
 
     it('emits an end-of-pagination notice on exhausted cursors and echoes effectiveRevision on cursor pages', async () => {

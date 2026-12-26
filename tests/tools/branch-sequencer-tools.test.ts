@@ -19,6 +19,7 @@ import { gitCherryPickTool } from '@/mcp-server/tools/definitions/git-cherry-pic
 import { gitCommitTool } from '@/mcp-server/tools/definitions/git-commit.tool.js';
 import { gitDiffTool } from '@/mcp-server/tools/definitions/git-diff.tool.js';
 import { gitMergeTool } from '@/mcp-server/tools/definitions/git-merge.tool.js';
+import { gitPullTool } from '@/mcp-server/tools/definitions/git-pull.tool.js';
 import { gitRebaseTool } from '@/mcp-server/tools/definitions/git-rebase.tool.js';
 import { gitResetTool } from '@/mcp-server/tools/definitions/git-reset.tool.js';
 import { gitRevertTool } from '@/mcp-server/tools/definitions/git-revert.tool.js';
@@ -26,6 +27,8 @@ import { gitSetWorkingDirTool } from '@/mcp-server/tools/definitions/git-set-wor
 import { gitSwitchTool } from '@/mcp-server/tools/definitions/git-switch.tool.js';
 import { gitTagTool } from '@/mcp-server/tools/definitions/git-tag.tool.js';
 import { initGitRunner } from '@/services/git/git-runner.js';
+import { parseRebaseTodo } from '@/services/git/operations/sequencer/rebase-todo.js';
+import type { RecoveryEntry } from '@/services/git/types.js';
 import { resetWorkingDirectory } from '@/services/git/working-directory.js';
 import {
   createTempDir,
@@ -1684,7 +1687,8 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       expect(start.isError).not.toBe(true);
       const startSc = getStructured(start);
       expect(startSc.result).toBe('empty');
-      expect(startSc.step).toEqual({ current: 1, total: 4 });
+      // The reword is three todo lines: its pick, its amend, and the record of what replaced it.
+      expect(startSc.step).toEqual({ current: 1, total: 5 });
       expect(
         (startSc.nextToolSuggestions as Array<{ args: { mode?: string }; toolName: string }>).map(
           (s) => `${s.toolName}:${s.args.mode}`,
@@ -2376,6 +2380,418 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       const skipped = await runToolContract(gitRevertTool, { path: repo.dir, mode: 'skip' });
       expect(getStructured(skipped)).toMatchObject({ result: 'skipped' });
       expect(repo.git(['log', '-1', '--format=%s']).trim()).toBe('Revert "feat: d"');
+    });
+  });
+
+  // ==========================================================================
+  // Files in the way of what a continue or skip goes on to apply
+  // ==========================================================================
+  describe('capturing before a continue or skip applies the rest', () => {
+    const TOOLS = {
+      git_cherry_pick: gitCherryPickTool,
+      git_merge: gitMergeTool,
+      git_rebase: gitRebaseTool,
+      git_revert: gitRevertTool,
+    };
+    type ToolName = keyof typeof TOOLS;
+
+    const call = (tool: ToolName, args: Record<string, unknown>): Promise<ContractResult> =>
+      runToolContract(TOOLS[tool], { path: repo.dir, ...args });
+    const resultOf = async (tool: ToolName, args: Record<string, unknown>): Promise<unknown> =>
+      getStructured(await call(tool, args)).result;
+    const read = (file: string): Promise<string> => fs.readFile(path.join(repo.dir, file), 'utf8');
+    const stopsInGit = (args: string[]): void => {
+      expect(() => repo.git(args, { GIT_EDITOR: 'true' })).toThrow();
+    };
+    const addIgnored = async (message = 'feat: secret'): Promise<string> => {
+      await repo.writeFile('secret', 'theirs\n');
+      repo.git(['add', '-f', 'secret']);
+      repo.git(['commit', '-q', '-m', message]);
+      return repo.git(['rev-parse', 'HEAD']).trim();
+    };
+
+    /**
+     * `topic` changes `f`, which main changed too, then adds `secret`, a path
+     * this repository ignores, then `g`. Returns its commits.
+     */
+    async function buildTopic(): Promise<string[]> {
+      await repo.commitFile('f', 'base\n', 'feat: base');
+      await fs.writeFile(path.join(repo.dir, '.git', 'info', 'exclude'), 'secret\n');
+      repo.git(['switch', '-q', '-c', 'topic']);
+      const commits = [
+        await repo.commitFile('f', 'topic\n', 'feat: f'),
+        await addIgnored(),
+        await repo.commitFile('g', 'g\n', 'feat: g'),
+      ];
+      repo.git(['switch', '-q', 'main']);
+      await repo.commitFile('f', 'main\n', 'feat: main f');
+      return commits;
+    }
+
+    /** Each way to a stop whose remaining commits write `secret`. Resolves to the tool that goes on. */
+    const stops: Record<string, () => Promise<ToolName>> = {
+      'a cherry-pick': async () => {
+        expect(await resultOf('git_cherry_pick', { commits: await buildTopic() })).toBe(
+          'conflicts',
+        );
+        return 'git_cherry_pick';
+      },
+      'a revert': async () => {
+        await buildTopic();
+        repo.git(['switch', '-q', 'topic']);
+        repo.git(['rm', '-q', 'secret']);
+        repo.git(['commit', '-q', '-m', 'chore: drop secret']);
+        await repo.commitFile('f', 'later\n', 'feat: later f');
+        const commits = ['topic~4', 'topic~1'];
+        expect(await resultOf('git_revert', { commits })).toBe('conflicts');
+        return 'git_revert';
+      },
+      'a mainline cherry-pick begun in git, of a merge': async () => {
+        await buildTopic();
+        repo.git(['switch', '-q', '-c', 'trunk', 'topic~2']);
+        repo.git(['merge', '-q', '--no-ff', '-m', 'Merge topic', 'topic']);
+        repo.git(['switch', '-q', 'main']);
+        stopsInGit(['cherry-pick', '-m', '1', 'trunk~1', 'trunk']);
+        return 'git_cherry_pick';
+      },
+      'a rebase': async () => {
+        await buildTopic();
+        repo.git(['switch', '-q', 'topic']);
+        expect(await resultOf('git_rebase', { upstream: 'main' })).toBe('conflicts');
+        return 'git_rebase';
+      },
+      'a rebase plan': async () => {
+        const [f, secret, g] = await buildTopic();
+        repo.git(['switch', '-q', 'topic']);
+        const plan = [
+          { action: 'reword', commit: f, message: 'feat: reworded' },
+          { action: 'pick', commit: g },
+          { action: 'squash', commit: secret },
+        ];
+        expect(await resultOf('git_rebase', { upstream: 'main', plan })).toBe('conflicts');
+        return 'git_rebase';
+      },
+      'a pull that rebases': async () => {
+        await buildTopic();
+        repo.git(['switch', '-q', 'topic']);
+        repo.git(['remote', 'add', 'origin', '.']);
+        repo.git(['config', 'branch.topic.remote', 'origin']);
+        repo.git(['config', 'branch.topic.merge', 'refs/heads/main']);
+        const pull = await runToolContract(gitPullTool, { path: repo.dir, strategy: 'rebase' });
+        expect(getStructured(pull).result).toBe('conflicts');
+        return 'git_rebase';
+      },
+      'a rebase on the apply backend': async () => {
+        await buildTopic();
+        repo.git(['switch', '-q', 'topic']);
+        repo.git(['config', 'rebase.backend', 'apply']);
+        expect(await resultOf('git_rebase', { upstream: 'main' })).toBe('conflicts');
+        return 'git_rebase';
+      },
+      'a rebaseMerges merge of a branch already replayed': async () => {
+        await repo.commitFile('f', 'base\n', 'feat: base');
+        await fs.writeFile(path.join(repo.dir, '.git', 'info', 'exclude'), 'secret\n');
+        repo.git(['switch', '-q', '-c', 'side']);
+        await addIgnored();
+        repo.git(['switch', '-q', '-c', 'topic', 'main']);
+        await repo.commitFile('f', 'topic\n', 'feat: f');
+        repo.git(['merge', '-q', '--no-ff', '-m', 'Merge side', 'side']);
+        repo.git(['switch', '-q', 'main']);
+        await repo.commitFile('f', 'main\n', 'feat: main f');
+        repo.git(['switch', '-q', 'topic']);
+        const args = { upstream: 'main', rebaseMerges: true };
+        expect(await resultOf('git_rebase', args)).toBe('conflicts');
+        // Only the merge is left, and it takes `secret` from the label.
+        expect(await read('.git/rebase-merge/git-rebase-todo')).toMatch(/^\s*merge -C \w+ side/);
+        return 'git_rebase';
+      },
+      'a rebase whose list holds a line this server cannot read': async () => {
+        await buildTopic();
+        repo.git(['switch', '-q', 'topic']);
+        repo.git(['config', 'core.commentChar', ';']);
+        await call('git_rebase', { upstream: 'main' });
+        const todo = await read('.git/rebase-merge/git-rebase-todo');
+        await repo.writeFile('.git/rebase-merge/git-rebase-todo', `; note\n${todo}`);
+        return 'git_rebase';
+      },
+    };
+
+    it.each(
+      Object.keys(stops).flatMap((stop) => [
+        [stop, 'continue'],
+        [stop, 'skip'],
+      ]),
+    )('%s: %s keeps the ignored file it overwrites', async (stop, mode) => {
+      const tool = await (stops[stop] as () => Promise<ToolName>)();
+      if (mode === 'continue') {
+        await repo.writeFile('f', 'resolved\n');
+        repo.git(['add', 'f']);
+      }
+      await repo.writeFile('secret', 'mine\n');
+      const res = await call(tool, { mode });
+      expect(getStructured(res)).toMatchObject({
+        result: mode === 'continue' ? 'continued' : 'skipped',
+        recovery: [{ kind: 'files', paths: ['secret'] }],
+      });
+      const [capture] = getStructured(res).recovery as [{ hash: string }];
+      expect(repo.git(['show', `${capture.hash}:secret`])).toBe('mine\n');
+      expect(await read('secret')).toBe('theirs\n');
+      expect(getText(res.content)).toContain(capture.hash);
+      expect(getText(res.content)).toContain('secret');
+    });
+
+    it.each<[string, ToolName, string]>([
+      ['rebase', 'git_rebase', 'continue'],
+      ['rebase', 'git_rebase', 'abort'],
+      ['merge', 'git_merge', 'continue'],
+      ['merge', 'git_merge', 'abort'],
+    ])(
+      'a %s with an autostash: %s %s keeps a file putting it back overwrites',
+      async (command, tool, mode) => {
+        await buildTopic();
+        repo.git(['switch', '-q', '-c', 'work', 'topic~2']);
+        await repo.writeFile('secret', 'stashed\n');
+        repo.git(['add', '-f', 'secret']);
+        stopsInGit([command, '--autostash', 'main']);
+        await repo.writeFile('f', 'resolved\n');
+        repo.git(['add', 'f']);
+        await repo.writeFile('secret', 'mine\n');
+        const res = getStructured(await call(tool, { mode }));
+        const files = (
+          res.recovery as Array<{ hash: string; kind: string; paths?: string[] }>
+        ).find(({ paths }) => paths?.includes('secret'));
+        expect(files).toMatchObject({ kind: 'files' });
+        expect(repo.git(['show', `${files?.hash}:secret`])).toBe('mine\n');
+        expect(await read('secret')).toBe('stashed\n');
+      },
+    );
+
+    it.each<[string, ToolName, Record<string, unknown>]>([
+      ['nothing is left', 'git_cherry_pick', { commits: ['topic~2'] }],
+      ['nothing is in the way', 'git_cherry_pick', { commits: ['topic~2', 'topic'] }],
+      [
+        'a cherry-pick with the last commit first',
+        'git_cherry_pick',
+        { commits: ['topic', 'topic~2'] },
+      ],
+    ])('continue captures nothing when %s', async (_label, tool, start) => {
+      await buildTopic();
+      expect(await resultOf(tool, start)).toBe('conflicts');
+      await repo.writeFile('f', 'resolved\n');
+      repo.git(['add', 'f']);
+      await repo.writeFile('secret', 'mine\n');
+      const res = getStructured(await call(tool, { mode: 'continue' }));
+      expect(res.result).toBe('continued');
+      expect(res).not.toHaveProperty('recovery');
+      expect(await read('secret')).toBe('mine\n');
+      expect(repo.git(['for-each-ref', 'refs/git-mcp-server'])).toBe('');
+    });
+
+    describe('an error after a capture names it', () => {
+      /** Checks that `res` failed with `reason` and lists the capture holding `secret`, on both surfaces. */
+      const expectListed = (res: ContractResult, reason: string, paths = ['secret']): void => {
+        const { data } = getErrorData(res);
+        expect(data?.reason).toBe(reason);
+        const files = (data?.captures as RecoveryEntry[] | undefined)?.find(
+          ({ kind }) => kind === 'files',
+        );
+        expect(files?.paths).toEqual(paths);
+        expect(repo.git(['show', `${files?.hash}:secret`])).toBe('mine\n');
+        expect(getText(res.content)).toContain(files?.hash);
+      };
+
+      it.each([
+        ['a cherry-pick', 'continue'],
+        ['a cherry-pick', 'skip'],
+        ['a rebase', 'continue'],
+        ['a rebase', 'skip'],
+        ['a rebase on the apply backend', 'continue'],
+      ])('%s: %s, when a later commit is blocked', async (stop, mode) => {
+        const tool = await (stops[stop] as () => Promise<ToolName>)();
+        if (mode === 'continue') {
+          await repo.writeFile('f', 'resolved\n');
+          repo.git(['add', 'f']);
+        }
+        await repo.writeFile('secret', 'mine\n');
+        await repo.writeFile('g', 'mine\n');
+        expectListed(await call(tool, { mode }), 'local_changes_conflict', ['g', 'secret']);
+        expect(await read('secret')).toBe('theirs\n');
+        expect(await read('g')).toBe('mine\n');
+      });
+
+      it('a cherry-pick start, when a later commit is blocked', async () => {
+        const [, secret, g] = await buildTopic();
+        await repo.writeFile('secret', 'mine\n');
+        await repo.writeFile('g', 'mine\n');
+        expectListed(
+          await call('git_cherry_pick', { commits: [secret, g] }),
+          'local_changes_conflict',
+          ['g', 'secret'],
+        );
+        expect(await read('secret')).toBe('theirs\n');
+      });
+
+      it.each<[string, () => Promise<ContractResult>]>([
+        [
+          'git_reset',
+          () => runToolContract(gitResetTool, { path: repo.dir, mode: 'keep', target: 'topic' }),
+        ],
+        ['git_switch', () => runToolContract(gitSwitchTool, { path: repo.dir, target: 'topic' })],
+        ['git_merge', () => call('git_merge', { ref: 'topic' })],
+      ])('%s, when git refuses over a local change', async (_tool, run) => {
+        await buildTopic();
+        await repo.writeFile('secret', 'mine\n');
+        await repo.writeFile('f', 'edited\n');
+        expectListed(await run(), 'local_changes_conflict');
+        expect(await read('secret')).toBe('mine\n');
+      });
+
+      it.each<[string, () => Promise<ContractResult>]>([
+        ['git_cherry_pick', () => call('git_cherry_pick', { commits: ['topic~1'] })],
+        ['git_merge', () => call('git_merge', { ref: 'side' })],
+        [
+          'git_pull',
+          () =>
+            runToolContract(gitPullTool, {
+              path: repo.dir,
+              remote: 'origin',
+              branch: 'side',
+              strategy: 'merge',
+            }),
+        ],
+      ])(
+        '%s, when the commit cannot be signed and git takes the files away again',
+        async (_tool, run) => {
+          await buildTopic();
+          repo.git(['switch', '-q', '-c', 'side', 'main~1']);
+          repo.git(['cherry-pick', 'topic~1']);
+          repo.git(['switch', '-q', 'main']);
+          repo.git(['remote', 'add', 'origin', '.']);
+          await repo.writeFile('secret', 'mine\n');
+          repo.git(['config', 'commit.gpgSign', 'true']);
+          repo.git(['config', 'gpg.program', 'false']);
+          vi.stubEnv('GIT_SIGN_COMMITS', undefined);
+          resetServerConfig();
+          expectListed(await run(), 'signing_failed');
+          await expect(read('secret')).rejects.toThrow('ENOENT');
+        },
+      );
+    });
+
+    describe('a refusal leaves the operation where it stopped, and the same call then works', () => {
+      const blockers: Record<string, { clear: () => Promise<void>; set: () => Promise<void> }> = {
+        nested_repository: {
+          set: async () => {
+            await fs.rm(path.join(repo.dir, 'secret'), { force: true });
+            runGitSync(repo.dir, ['init', '-q', 'secret']);
+            await repo.writeFile('secret/work', 'mine\n');
+          },
+          clear: () => fs.rm(path.join(repo.dir, 'secret'), { recursive: true }),
+        },
+        hook_rejected: {
+          set: async () => {
+            await fs.writeFile(
+              path.join(repo.dir, '.git', 'hooks', 'reference-transaction'),
+              '#!/bin/sh\n! grep -q refs/git-mcp-server\n',
+              { mode: 0o755 },
+            );
+          },
+          clear: () => fs.rm(path.join(repo.dir, '.git', 'hooks', 'reference-transaction')),
+        },
+        capture_failed: {
+          set: async () => {
+            await fs.rm(path.join(repo.dir, '.git', 'refs', 'git-mcp-server'), {
+              recursive: true,
+              force: true,
+            });
+            await repo.writeFile('.git/refs/git-mcp-server', '');
+          },
+          clear: () => fs.rm(path.join(repo.dir, '.git', 'refs', 'git-mcp-server')),
+        },
+      };
+
+      it.each(
+        Object.keys(blockers).flatMap((reason) => [
+          [reason, 'a cherry-pick', 'continue'],
+          [reason, 'a rebase', 'continue'],
+          [reason, 'a revert', 'skip'],
+        ]),
+      )('%s on %s, %s', async (reason, stop, mode) => {
+        const tool = await (stops[stop] as () => Promise<ToolName>)();
+        if (mode === 'continue') {
+          await repo.writeFile('f', 'resolved\n');
+          repo.git(['add', 'f']);
+        }
+        await repo.writeFile('secret', 'mine\n');
+        const blocker = blockers[reason] as (typeof blockers)[string];
+        await blocker.set();
+        const state = (): string[] => [
+          repo.git(['rev-parse', 'HEAD']),
+          repo.git(['ls-files', '--stage']),
+          repo.git(['status']),
+        ];
+        const before = state();
+        const refused = getErrorData(await call(tool, { mode }));
+        expect(refused.data?.reason).toBe(reason);
+        expect(state()).toEqual(before);
+
+        await blocker.clear();
+        expect(await resultOf(tool, { mode })).toBe(mode === 'continue' ? 'continued' : 'skipped');
+      });
+    });
+
+    it('reads every command git accepts in a rebase todo', () => {
+      const read = (...lines: string[]) => parseRebaseTodo(lines.join('\n'));
+      const nothing = { commits: [], hasUnknown: false, labels: [], targets: [] };
+      expect(
+        read(
+          'pick a1 # subject',
+          'p a2',
+          'reword a3',
+          '  r\ta4 x',
+          'edit a5',
+          'e a6',
+          'squash a7',
+          's a8\r',
+          'fixup a9',
+          'f -C b1 # x',
+          'fixup -c b2',
+          'f -Cb3',
+        ),
+      ).toEqual({
+        ...nothing,
+        commits: ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7', 'a8', 'a9', 'b1', 'b2', 'b3'],
+      });
+      expect(
+        read('merge -C c1 one two # Merge', 'm -c c2 three', 'merge four # x', 'merge -Cc3 five'),
+      ).toEqual({
+        ...nothing,
+        commits: ['c1', 'c2', 'c3'],
+        targets: ['one', 'two', 'three', 'four', 'five'],
+      });
+      expect(read('label one', 'l two', 'reset one # x', 't v1.0', 'reset [new root]')).toEqual({
+        ...nothing,
+        labels: ['one', 'two'],
+        targets: ['one', 'v1.0'],
+      });
+      expect(
+        read(
+          'exec make a1',
+          'x ls',
+          'break',
+          'b',
+          'noop',
+          'drop d1',
+          'd d2',
+          'u refs/heads/x',
+          'update-ref refs/heads/y',
+          '# pick a1',
+          '',
+        ),
+      ).toEqual(nothing);
+      for (const line of ['pick', 'frobnicate a1', '; note', 'fixup -C']) {
+        expect(read('pick a1', line).hasUnknown, line).toBe(true);
+      }
     });
   });
 

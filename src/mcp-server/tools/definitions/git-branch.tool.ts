@@ -203,7 +203,7 @@ export const gitBranchTool = tool('git_branch', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A reference-transaction hook refused the branch update (its output is in data.hookOutput). The message says where the branch points now.',
+      when: 'A reference-transaction hook refused the branch update (its output is in data.hookOutput). The message says where the branch points now. Or a reference-transaction hook refused the recovery ref that is pinned first, and nothing was changed.',
       recovery: 'Fix what data.hookOutput reports, then call git_branch again with the same input.',
       thrownBy: 'service',
     },

@@ -13,6 +13,7 @@ import { assertWorkingTree } from '../../repository-layout.js';
 import type { RecoveryEntry, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { failedHookOf, hookFailedAfterNotice, hookRejectedError } from '../hook-failure.js';
+import { withCapturesListed } from '../listed-captures.js';
 import { listDiffPaths } from '../path-listing.js';
 import { getHeadSha, requireRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus, type StatusCounts, toStatusCounts } from '../repository-status.js';
@@ -117,10 +118,13 @@ export async function restorePaths(
        * too, as `restore --staged --worktree` does to a path HEAD lacks. `-f`
        * goes ahead for content edited since it was staged, as `restore` does.
        */
-      await runner.exec(
-        ['rm', ...(target === 'staged' ? ['--cached'] : []), '-r', '-f', '--', ...input.paths],
-        { cwd: repo.root, isWrite: true },
-        ctx,
+      await withCapturesListed(
+        runner.exec(
+          ['rm', ...(target === 'staged' ? ['--cached'] : []), '-r', '-f', '--', ...input.paths],
+          { cwd: repo.root, isWrite: true },
+          ctx,
+        ),
+        recovery,
       );
     } else {
       const args: string[] = ['restore'];
@@ -129,10 +133,9 @@ export async function restorePaths(
       if (sourceSha !== undefined) args.push(`--source=${sourceSha}`);
       // NEVER pass `--end-of-options` before `--` on `git restore`.
       args.push('--', ...input.paths);
-      const res = await runner.exec(
-        args,
-        { cwd: repo.root, isWrite: true, blockingHooks: ['post-checkout'] },
-        ctx,
+      const res = await withCapturesListed(
+        runner.exec(args, { cwd: repo.root, isWrite: true, blockingHooks: ['post-checkout'] }, ctx),
+        recovery,
       );
 
       // git runs post-checkout after restoring, and its exit code replaces or joins git's own.

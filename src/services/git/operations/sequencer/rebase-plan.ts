@@ -1,8 +1,8 @@
 /**
  * @fileoverview Compiles a declarative `git_rebase` plan into the todo list,
- * message files, and sequence editor git runs it with, keeps that private
- * temporary directory until the rebase ends, and picks the message cleanup the
- * plan's commits need.
+ * message files, scripts, and sequence editor git runs it with, keeps that
+ * private temporary directory until the rebase ends, and picks the message
+ * cleanup the plan's commits need.
  * @module services/git/operations/sequencer/rebase-plan
  */
 
@@ -49,6 +49,42 @@ const joinExecLine = (msgPath: string, foldedPath: string): string => {
   const target = posixShellQuote(msgPath);
   return `exec git -c log.showSignature=false -c i18n.logOutputEncoding=UTF-8 show -s --format=%B HEAD > ${target} && echo >> ${target} && cat ${posixShellQuote(foldedPath)} >> ${target}`;
 };
+
+/** git's list of the commits a rebase replaced, `<old> <new>` per line, inside the git directory. */
+const REWRITTEN_LIST = 'rebase-merge/rewritten-list';
+
+/**
+ * The script that corrects `REWRITTEN_LIST` once a plan's `exec` lines have
+ * amended the commit that `first` and the commits folded into it became. git
+ * copies notes and feeds `post-rewrite` from that list, and adds to it as each
+ * command finishes, so it names commits the amends then replaced. Looking a
+ * line up by its old commit leaves every other line as git wrote it, and holds
+ * however the amends went: made, dropped with a skipped commit, or made by hand
+ * at a stop.
+ *
+ * git fast-forwards over the first picks of an unchanged base and lists none of
+ * them, unless a fold comes right after, where a plan has its `exec`. So `first`
+ * is added when nothing is listed ahead of its group.
+ */
+function recordHeadScript(gitDir: string, [first, ...folded]: readonly string[]): string {
+  const list = posixShellQuote(path.join(gitDir, REWRITTEN_LIST));
+  const next = posixShellQuote(path.join(gitDir, `${REWRITTEN_LIST}.git-mcp-server`));
+  return `head=$(git rev-parse HEAD) || exit
+: >> ${list}
+{
+  read -r old new < ${list}
+  case $old in
+    ${["''", ...folded].join('|')}) echo "${first} $head" ;;
+  esac
+  while read -r old new; do
+    case $old in
+      ${[first, ...folded].join('|')}) new=$head ;;
+    esac
+    echo "$old $new"
+  done < ${list}
+} > ${next} && mv -f ${next} ${list}
+`;
+}
 
 /**
  * Returns the part of a squashed commit's message that git joins: all of it,
@@ -120,8 +156,29 @@ export async function materializeRebasePlan(
      * file is written during the rebase, by an `exec` that joins the messages:
      * git's own join would drop their lines that start with `#`. Plan validation
      * allows a message only on those two actions.
+     *
+     * The commits folded into one form a group, a lone `pick` or `reword`
+     * included. A group with an amend ends in an `exec` of `recordHeadScript`: a
+     * line of its own, so it still runs when a stop drops or cuts off the amend.
      */
+    let group: string[] = [];
+    let isAmended = false;
+    const closeGroup = async (): Promise<void> => {
+      const [first] = group;
+      if (isAmended && first !== undefined) {
+        const scriptPath = path.join(runDir, `record-${first}.sh`);
+        await fs.writeFile(scriptPath, recordHeadScript(gitDir, group), {
+          encoding: 'utf8',
+          mode: 0o600,
+        });
+        todoLines.push(`exec . ${posixShellQuote(scriptPath)}`);
+      }
+      group = [];
+      isAmended = false;
+    };
     for (const entry of resolvedPlan) {
+      if (entry.action === 'pick' || entry.action === 'reword') await closeGroup();
+      if (entry.action !== 'drop') group.push(entry.sha);
       const msgPath = planMessagePath(runDir, entry.sha);
       if (entry.message !== undefined) {
         await fs.writeFile(msgPath, normalizeCommitMessage(entry.message), {
@@ -143,8 +200,10 @@ export async function materializeRebasePlan(
       todoLines.push(`${entry.action === 'reword' ? 'pick' : entry.action} ${entry.sha}`);
       if (entry.message !== undefined || entry.action === 'squash') {
         todoLines.push(`${amendExecLine(msgPath)}${signingTail}`);
+        isAmended = true;
       }
     }
+    await closeGroup();
 
     const todoPath = path.join(runDir, 'git-rebase-todo');
     const editorScriptPath = path.join(runDir, 'seq-editor.mjs');
@@ -196,29 +255,38 @@ const FOLD_TEMPLATE_RE = /^\S+ This is a combination of \d+ commits\.\n/;
 
 /**
  * Puts a plan's amend `exec` back at the top of the todo when a hook or a
- * timeout stopped it before it replaced git's `squash` template. git does not
- * run a failed `exec` again, so going on would leave the template as the
- * commit's message.
+ * timeout stopped it before it amended the commit. git does not run a failed
+ * `exec` again, so going on would leave git's template as a squashed commit's
+ * message, and a reworded commit with its old one. That one a `skip` accepts,
+ * and a commit the caller amended at the stop keeps the caller's message.
  */
 export async function requeueStoppedAmend(
   repo: ResolvedRepo,
+  mode: 'continue' | 'skip',
   runner: GitRunner,
   ctx: Context,
 ): Promise<void> {
-  const [runDir, done] = await Promise.all([
+  const [runDir, done, rewritten] = await Promise.all([
     readGitDirMarker(repo.gitDir, REBASE_TMP_POINTER_FILE),
     readGitDirMarker(repo.gitDir, 'rebase-merge/done'),
+    readGitDirMarker(repo.gitDir, REWRITTEN_LIST),
   ]);
   const stoppedCommand = done?.split('\n').at(-1);
   if (runDir === null || !isPlanAmend(stoppedCommand, path.basename(runDir))) return;
 
-  const headMessage = await readOutputBytes(
+  const head = await readOutputBytes(
     repo.root,
-    ['show', '-s', '--format=%B', '--end-of-options', 'HEAD'],
+    ['show', '-s', '--format=%H%n%B', '--end-of-options', 'HEAD'],
     runner,
     ctx,
   );
-  if (!FOLD_TEMPLATE_RE.test(headMessage)) return;
+  const [headSha = ''] = head.split('\n', 1);
+  // HEAD is still what the pick or squash left: the last commit git listed, or the picked one itself where git fast-forwarded over it.
+  const isUnamended =
+    rewritten?.endsWith(` ${headSha}`) === true ||
+    isPlanAmend(stoppedCommand, path.basename(planMessagePath(runDir, headSha)));
+  const isTemplate = FOLD_TEMPLATE_RE.test(head.slice(headSha.length + 1));
+  if (!isTemplate && !(isUnamended && mode === 'continue')) return;
   const todoPath = path.join(repo.gitDir, 'rebase-merge', 'git-rebase-todo');
   const todo = await fs.readFile(todoPath, 'utf8');
   if (!todo.startsWith(`${stoppedCommand}\n`)) {

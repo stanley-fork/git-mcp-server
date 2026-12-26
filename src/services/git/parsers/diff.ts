@@ -134,39 +134,45 @@ function mapStatusCodeToChange(code: string): FileChangeKind {
 }
 
 /**
- * Parses `git diff --name-status -z [-M]` output.
+ * Returns a function that takes the NUL-terminated tokens of
+ * `git diff --name-status -z [-M]` one at a time and calls `onEntry` as each
+ * entry completes.
  * Normal entries are `<status>\0<path>\0`.
  * Renamed/copied entries (`R<score>` / `C<score>`) are `<status>\0<origPath>\0<newPath>\0`.
+ * A merge's combined entries have one letter per parent and always one path: `RM\0<path>\0`.
  */
-export function parseNameStatusZ(stdout: string): NameStatusEntry[] {
-  const tokens = stdout.split('\0');
-  const entries: NameStatusEntry[] = [];
-
-  for (let i = 0; i < tokens.length; i += 1) {
-    const status = tokens[i];
-    if (status === undefined || status.length === 0) continue;
-
-    const change = mapStatusCodeToChange(status);
-    if (change === 'renamed' || change === 'copied') {
-      const fromPath = tokens[i + 1];
-      const toPath = tokens[i + 2];
-      i += 2;
-      if (toPath !== undefined && toPath.length > 0) {
-        entries.push({
-          path: toPath,
-          change,
-          ...(fromPath !== undefined && fromPath.length > 0 ? { from: fromPath } : {}),
-        });
-      }
-    } else {
-      const filePath = tokens[i + 1];
-      i += 1;
-      if (filePath !== undefined && filePath.length > 0) {
-        entries.push({ path: filePath, change, ...(status === 'U' ? { unmerged: true } : {}) });
-      }
+export function nameStatusReader(
+  onEntry: (entry: NameStatusEntry) => void,
+): (token: string) => void {
+  let status = '';
+  let from: string | undefined;
+  return (token) => {
+    if (status === '') {
+      // `git show --format=` can put blank lines ahead of a commit's first status.
+      status = stripLeadingNewlines(token);
+      return;
     }
-  }
+    if (from === undefined && /^[RC]\d/.test(status)) {
+      from = token;
+      return;
+    }
+    if (token !== '') {
+      onEntry({
+        path: token,
+        change: mapStatusCodeToChange(status),
+        ...(from ? { from } : {}),
+        ...(status === 'U' ? { unmerged: true } : {}),
+      });
+    }
+    status = '';
+    from = undefined;
+  };
+}
 
+/** Parses complete `git diff --name-status -z [-M]` output: see `nameStatusReader`. */
+export function parseNameStatusZ(stdout: string): NameStatusEntry[] {
+  const entries: NameStatusEntry[] = [];
+  stdout.split('\0').forEach(nameStatusReader((entry) => entries.push(entry)));
   return entries;
 }
 

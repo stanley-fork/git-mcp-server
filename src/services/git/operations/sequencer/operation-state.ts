@@ -2,8 +2,8 @@
  * @fileoverview In-progress operation checks and abort shared by `git_merge`,
  * `git_rebase`, `git_cherry_pick`, and `git_revert`: refuse to start over an
  * active operation, require the operation a continue / skip / abort targets,
- * refuse to start or continue over unresolved conflicts, capture before an abort or
- * skip discards work, recognize and answer a replay that stopped empty, and
+ * refuse to start or continue over unresolved conflicts, capture before a step
+ * overwrites or discards work, recognize and answer a replay that stopped empty, and
  * answer conflicts git records with no operation to continue.
  * @module services/git/operations/sequencer/operation-state
  */
@@ -21,11 +21,14 @@ import type {
   RecoveryEntry,
   ResolvedRepo,
 } from '../../types.js';
+import { readUnrestoredChanges, type UnrestoredChanges } from '../autostash.js';
 import { failedHookOf, hookRejectedError } from '../hook-failure.js';
-import { type NextToolSuggestion, toSuggestedPath } from '../next-tool-suggestions.js';
+import { withCapturesListed } from '../listed-captures.js';
+import { buildResolveSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
 import { listDiffPaths } from '../path-listing.js';
 import { getHeadSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import type { IncomingFiles } from './incoming-files.js';
 
 /** Throws `operation_in_progress` when any sequencer operation is active. */
 export async function assertNoOperationInProgress(
@@ -83,6 +86,32 @@ export async function assertConflictsResolved(
 }
 
 /**
+ * Captures the untracked and ignored files a start or continue would overwrite,
+ * as the `recovery` field of its result: absent when nothing is in the way.
+ * Throws `nested_repository` or `capture_failed`.
+ */
+export async function captureIncomingFiles(
+  repo: ResolvedRepo,
+  tool: string,
+  mode: 'continue' | 'start',
+  incoming: IncomingFiles,
+  runner: GitRunner,
+  ctx: Context,
+): Promise<{ recovery?: RecoveryEntry[] }> {
+  const capture = await captureWorkingTreeAndPaths({
+    root: repo.root,
+    gitDir: repo.gitDir,
+    tool,
+    mode,
+    includeTracked: false,
+    ...incoming,
+    runner,
+    ctx,
+  });
+  return capture !== null ? { recovery: [capture] } : {};
+}
+
+/**
  * Captures what an abort or skip discards before it runs: tracked working-tree
  * changes, conflict resolutions included, plus untracked and ignored files at
  * every path where the index differs from `previousHead` or from `incomingHead`
@@ -91,13 +120,15 @@ export async function assertConflictsResolved(
  * the index records as renamed away is untracked, and the reset writes over it
  * when it is ignored. A rebase discards with a hard reset, which also rewrites
  * tracked paths replaced on disk, so those are probed too; the other kinds
- * leave them alone. Throws `nested_repository` or `capture_failed`.
+ * leave them alone. `next` is what git goes on to write after the discard, and
+ * joins the same capture. Throws `nested_repository` or `capture_failed`.
  */
 export async function captureBeforeDiscard(
   repo: ResolvedRepo,
   discard: {
     incomingHead: string | null;
     mode: 'abort' | 'skip';
+    next?: IncomingFiles;
     previousHead: string;
     tool: string;
   },
@@ -124,8 +155,8 @@ export async function captureBeforeDiscard(
     tool: discard.tool,
     mode: discard.mode,
     includeTracked: true,
-    incomingPaths,
-    incomingTrees: resetTargets,
+    incomingPaths: [...incomingPaths, ...(discard.next?.incomingPaths ?? [])],
+    incomingTrees: [...resetTargets, ...(discard.next?.incomingTrees ?? [])],
     runner,
     ctx,
   });
@@ -135,25 +166,32 @@ export async function captureBeforeDiscard(
 /**
  * Aborts the active `kind` operation (`git <kind> --abort`) after
  * `captureBeforeDiscard`. Throws `no_operation_in_progress` when nothing is
- * active, and `nested_repository` or `capture_failed` with nothing aborted.
+ * active, and `nested_repository` or `capture_failed` with nothing aborted. The
+ * result carries a `notice` when git could not put back changes it had set aside.
  */
 export async function abortOperationInProgress(
   repo: ResolvedRepo,
   operation: {
     incomingHead: string | null;
     kind: InProgressOperationKind;
+    next?: IncomingFiles;
     previousHead: string;
     tool: string;
   },
   runner: GitRunner,
   ctx: Context,
-): Promise<{ head: string; recovery: RecoveryEntry[] }> {
+): Promise<
+  Pick<UnrestoredChanges, 'conflicts' | 'notice'> & { head: string; recovery: RecoveryEntry[] }
+> {
   await requireOperationInProgress(repo.gitDir, operation.kind, 'abort');
   const recovery = await captureBeforeDiscard(repo, { ...operation, mode: 'abort' }, runner, ctx);
-  const res = await runner.exec(
-    [operation.kind, '--abort'],
-    { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
-    ctx,
+  const res = await withCapturesListed(
+    runner.exec(
+      [operation.kind, '--abort'],
+      { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
+      ctx,
+    ),
+    recovery,
   );
   const failedHook = failedHookOf(res);
   if (failedHook !== undefined) {
@@ -169,34 +207,17 @@ export async function abortOperationInProgress(
         : "Fix what data.hookOutput reports, then check git_status and call git_reset { mode: 'merge' } if changes are left staged.",
     });
   }
-  return { head: (await getHeadSha(repo.root, ctx)) ?? '', recovery };
+  const [head, { nextToolSuggestions: _, ...unrestored }] = await Promise.all([
+    getHeadSha(repo.root, ctx),
+    readUnrestoredChanges(repo, res, undefined, ctx),
+  ]);
+  return { head: head ?? '', recovery, ...unrestored };
 }
 
 /** Detects git's "now empty" stop: a replayed commit whose change is already present. */
 export function isEmptyReplayOutput(stdout: string, stderr: string): boolean {
   const lower = `${stdout}\n${stderr}`.toLowerCase();
   return lower.includes('is now empty') || lower.includes('nothing to commit');
-}
-
-/** Suggests inspecting the conflicted files, then staging them once resolved. */
-export function buildResolveSuggestions(
-  conflicts: readonly ConflictEntry[],
-  repoPath: string | undefined,
-): NextToolSuggestion[] {
-  const pathArg = repoPath !== undefined ? { path: repoPath } : {};
-  const paths = conflicts.map((c) => toSuggestedPath(c.path));
-  return [
-    {
-      toolName: 'git_diff',
-      reason: 'Inspect conflict markers in the conflicted files.',
-      args: { ...pathArg, paths },
-    },
-    {
-      toolName: 'git_add',
-      reason: 'Stage the conflicted files once markers are resolved.',
-      args: { ...pathArg, paths },
-    },
-  ];
 }
 
 /**
