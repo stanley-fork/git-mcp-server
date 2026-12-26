@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [3.0.5](changelog/3.0.x/3.0.5.md) — 2026-12-26
+
+git_add no longer reports success after staging part of a patch; continue, skip, and files that replace a submodule no longer destroy uncommitted work without a capture; git_stash and git_remote report a refusing hook; git_reset works on git before 2.43.1.
+
 ## [3.0.4](changelog/3.0.x/3.0.4.md) — 2026-12-22 · 🛡️ Security
 
 git_clone reports or checks out submodules; failing hooks return hook_rejected or a notice; oversized limits are clamped; calls that would destroy files in a nested repository are refused; commit and tag messages keep # lines; with GIT_BASE_DIR set, a clone source is checked however git reads it.

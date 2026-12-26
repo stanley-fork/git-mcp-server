@@ -1,6 +1,6 @@
 # git-mcp-server - Directory Structure
 
-Generated on: 2026-12-22 17:22:21
+Generated on: 2026-12-26 17:18:14
 
 ```text
 git-mcp-server/
@@ -222,6 +222,7 @@ git-mcp-server/
 │   │       │   │   ├── commit-changes.ts
 │   │       │   │   ├── manage-branch.ts
 │   │       │   │   ├── manage-tag.ts
+│   │       │   │   ├── patch-hunks.ts
 │   │       │   │   ├── reset-repository.ts
 │   │       │   │   ├── restore-paths.ts
 │   │       │   │   ├── stage-changes.ts
@@ -251,16 +252,22 @@ git-mcp-server/
 │   │       │   │   └── remote-url-containment.ts
 │   │       │   ├── sequencer/
 │   │       │   │   ├── commit-replay.ts
+│   │       │   │   ├── incoming-files.ts
 │   │       │   │   ├── merge-operation.ts
 │   │       │   │   ├── operation-state.ts
 │   │       │   │   ├── pending-commit.ts
 │   │       │   │   ├── rebase-operation.ts
 │   │       │   │   ├── rebase-plan.ts
+│   │       │   │   ├── rebase-todo.ts
+│   │       │   │   ├── staged-submodules.ts
 │   │       │   │   └── stopped-by-hook.ts
+│   │       │   ├── autostash.ts
 │   │       │   ├── commit-message.ts
 │   │       │   ├── commit-range.ts
 │   │       │   ├── diff-file-stats.ts
 │   │       │   ├── hook-failure.ts
+│   │       │   ├── late-capture.ts
+│   │       │   ├── listed-captures.ts
 │   │       │   ├── multi-mode-fields.ts
 │   │       │   ├── next-tool-suggestions.ts
 │   │       │   ├── path-listing.ts
@@ -291,12 +298,15 @@ git-mcp-server/
 │   │       ├── git-url.ts
 │   │       ├── hook-trace.ts
 │   │       ├── nested-repositories.ts
+│   │       ├── nul-records.ts
 │   │       ├── path-exists.ts
 │   │       ├── recovery.ts
 │   │       ├── repository-layout.ts
 │   │       ├── signing.ts
+│   │       ├── submodule-checkouts.ts
 │   │       ├── types.ts
-│   │       └── working-directory.ts
+│   │       ├── working-directory.ts
+│   │       └── working-tree-paths.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
@@ -343,6 +353,7 @@ git-mcp-server/
 │       ├── message-lines.test.ts
 │       ├── nested-repositories.test.ts
 │       ├── read-tools.test.ts
+│       ├── rebase-notes.test.ts
 │       ├── remote-branch-guess.test.ts
 │       ├── remote-worktree-tools.test.ts
 │       ├── shared-ref-names.test.ts

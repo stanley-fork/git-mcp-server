@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-3.0.4-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/git-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/git-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/git-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-3.0.5-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/git-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/git-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/git-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -164,7 +164,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_add` <sub>tool</sub>
 
-- Pass either `paths` (`["."]` to stage everything) or `patch` (unified diff hunks from `git_diff`), never both; optional `trackedOnly` (`-u`) and `force` (`-f`); a patch git cannot read is retried with a final newline, then recounted hunk headers, before failing with `patch_malformed`
+- Pass either `paths` (`["."]` to stage everything) or `patch` (unified diff hunks from `git_diff`), never both; optional `trackedOnly` (`-u`) and `force` (`-f`); a patch git cannot read is retried with a final newline, then recounted hunk headers, before failing with `patch_malformed`; no change in it is ever skipped without an error, and a `notice` names lines read as text
 - Returns staged entries plus `unstagedRemaining` and `untrackedRemaining` counts
 
 ---
@@ -238,6 +238,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 - `mode`: `"start"` (default; requires `upstream`, optional `onto`, `plan`, `autosquash`, `rebaseMerges`), `"continue"`, `"skip"`, or `"abort"`
 - Declarative `plan` accepts ordered `{ action: "pick" | "reword" | "squash" | "fixup" | "drop", commit, message? }` entries covering every commit in `upstream...HEAD` (exclusive with `autosquash` and `rebaseMerges`); a `squash` without `message` joins the folded messages
 - Pins the pre-rebase tip before starting; returns `result`, `head`, `previousHead`, `rewritten`, `step`, `conflicts`, `signed`, `recovery`, and `nextToolSuggestions`
+- `continue` and `skip` also capture untracked and ignored files the remaining commits would overwrite; notes that `notes.rewriteRef` covers follow every commit of a `plan`
 
 ---
 
@@ -338,7 +339,7 @@ Git-specific:
 
 - **Three-layer argument safety** — schema validation rejects leading `-` (and leading `+` on branch, tag, and remote names) and unsafe URL schemes; per-subcommand flag allow-lists block dangerous flags (`--upload-pack`, `--config`, `--exec`, `--output`); `--end-of-options` and `--` isolate positional values
 - **`GIT_BASE_DIR` containment** — resolves symlinks and Windows junctions with `realpath` before handing any repository, worktree, clone destination, local remote URL, or file path to `git`, throwing `outside_base_dir` on escapes; opt in to `GIT_BASE_DIR_FROM_ROOTS` to take the directories from the client's MCP roots
-- **Pinned recovery captures** — destructive operations capture tracked edits, conflict resolutions, at-risk untracked/ignored files, displaced branch tips, tag objects, and dropped stashes under non-expiring `refs/git-mcp-server/recovery/` refs before mutating; if capture fails (`capture_failed`), nothing runs, and an operation that would delete or overwrite files in a nested repository, which no capture can hold, is refused (`nested_repository`)
+- **Pinned recovery captures** — destructive operations capture tracked edits, conflict resolutions, at-risk untracked/ignored files, displaced branch tips, tag objects, and dropped stashes under non-expiring `refs/git-mcp-server/recovery/` refs before mutating; if capture fails (`capture_failed`) or a hook refuses the ref (`hook_rejected`), nothing is destroyed: only the fetch of a `git_pull` and the apply of a `git_stash` pop come first. An operation that would delete or overwrite files in a nested repository, or uncommitted work in a submodule checkout, which no capture can hold, is refused (`nested_repository`)
 - **Irreversible-action confirmation** — `git_clean` (`preview: false`), force-pushing or deleting a branch matching `GIT_PROTECTED_BRANCHES`, force-pushing tags (bulk or single-tag `force: "always"`), and deleting remote tags require `confirmed: true` by default, or interactive human approval via MCP elicitation when `GIT_ELICIT_CONFIRMATION=true` (bound to single-use `ctx.state` records)
 - **Read-only mode & parallel worktree safety** — `GIT_READ_ONLY=true` exposes only the 9 read tools and disables write tools and `git_wrapup`; writes serialize per working tree with lock-contention retries while reads stay lock-free (`GIT_OPTIONAL_LOCKS=0`), and parallel agents isolate in linked worktrees (`git_worktree add`)
 - **Config-driven signing with read-back** — unset `GIT_SIGN_COMMITS` follows git config, `true` signs with unsigned fallback and `signingWarning`, `false` disables signing; `signed` is read back from the created git object rather than assumed from flags
