@@ -4,7 +4,7 @@ description: Multi-hop workflows, safety gates, and recovery paths for git_* too
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2.1"
+  version: "1.2.2"
 ---
 
 ## Scope
@@ -28,7 +28,7 @@ Local git repositories via the system `git` binary (≥ 2.24); no remote hosting
 - **Stop on unresolved conflicts:** Never call `continue` on a sequencer tool until every path in `conflicts` has been edited to remove markers and staged via `git_add`.
 - **Respect `GIT_READ_ONLY`:** In read-only deployments only nine read tools are registered (`git_wrapup_instructions` and all write tools are disabled); inspect with `git_set_working_dir`, `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_reflog`, `git_list_refs`, and `git_changelog_analyze`.
 
-- **Failing git hooks:** A failed `post-checkout` hook comes back as a success with a notice. After `hook_rejected`, follow the hint before retrying, since files may already have changed.
+- **Failing git hooks:** A failed `post-checkout` hook comes back as a success with a notice. After `hook_rejected`, follow the hint before retrying, since files may already have changed. A partly applied `git_stash` pop lists what it wrote in `data.changed` and `data.added`; take those back first, as the hint says.
 
 ## Core chain
 
@@ -43,17 +43,18 @@ Local git repositories via the system `git` binary (≥ 2.24); no remote hosting
 1. Any conflicted sequencer call, `git_pull`, or `git_stash` pop/apply returns `conflicts` and pre-filled `nextToolSuggestions` rather than failing.
 2. Inspect conflict markers with `git_diff` scoped to the conflicted paths, edit the files with your file tools, then stage them with `git_add`.
 3. Follow `nextToolSuggestions`: usually the owner tool (`git_merge`, `git_rebase`, `git_cherry_pick`, or `git_revert`) in `continue` mode, or `abort` mode to restore pre-operation state (captured first). When git records no operation to continue (a conflicted squash merge, or a single `noCommit` cherry-pick or revert), conclude with `git_commit` or back out with `git_reset` in merge mode. For a conflicted `git_stash` pop/apply, back out with `git_reset` in merge mode; the stash entry stays in the stash list.
+4. Read `notice` even when the result is `merged` or `rebased`: under `merge.autoStash` or `rebase.autoStash` git sets uncommitted changes aside first, and putting them back can leave conflicts of its own, or leave the changes in `stash@{0}`.
 
 ### Restoring a recovery capture
 
-Destructive operations (`git_reset`, `git_restore`, sequencer `abort` and `skip`, `git_branch` delete/force, `git_tag` delete/force, `git_stash` drop/clear, forced `git_worktree` remove, `git_stash` push, or overwrites of at-risk untracked/ignored files) pin a non-expiring capture under `refs/git-mcp-server/recovery/` before mutating. List captures with `git_list_refs` in recovery mode (optionally filtered by tool), then restore by capture kind:
+Destructive operations (`git_reset`, `git_restore`, sequencer `skip` and `abort`, `git_branch` delete/force, `git_tag` delete/force, `git_stash` drop/clear, forced `git_worktree` remove, `git_stash` push, or overwrites of at-risk untracked/ignored files) pin a non-expiring capture under `refs/git-mcp-server/recovery/` before mutating. A result names its captures in `recovery`, and a call that fails partway names them in `data.captures`. List every capture with `git_list_refs` in recovery mode (optionally filtered by tool), then restore by capture kind:
 
 - **Files capture:** `git_restore` targeting the working tree with the capture hash as source (the capture's second parent holds the index tree).
 - **Tip capture:** `git_branch` create from the capture hash, or `git_reset` hard to it.
 - **Tag capture:** `git_tag` create pointing at the capture hash.
 - **Stash capture:** `git_stash` apply using the capture hash.
 
-Note: ignored files inside a removed worktree are not captured, and an ignored nested repository there is deleted with them. Nested repositories are never captured: any other call that would delete or overwrite files in one fails with `nested_repository`, so move the directories in `data.paths` out of the way (or delete them if unneeded) and retry.
+Note: ignored files inside a removed worktree are not captured, and an ignored nested repository there is deleted with them. Nested repositories are never captured: any other call that would delete or overwrite files in one fails with `nested_repository`, and so does one that would take uncommitted or ignored files from a submodule checkout. Follow the hint: move the directories in `data.paths` out of the way (or delete them if unneeded), or stash inside the submodule by passing its directory as `path`, then retry.
 
 A fresh `git_clone` leaves submodules empty and names them in its notice; pass `recurseSubmodules: true` when their files are needed.
 
